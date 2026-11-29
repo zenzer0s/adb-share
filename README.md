@@ -10,10 +10,19 @@ No VPN, no port forwarding, no public IP, and no custom server to host. Works fo
 - **Auto-starts local ADB** — automatically runs `adb start-server` on the host if needed.
 - **Connection limits** — optional `--max-clients` cap on concurrent remote sessions.
 
-## Build
+## Install (Any Linux Distro)
+```bash
+curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash
+```
+Or install system-wide to `/usr/local/bin`:
+```bash
+curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash -s -- --system
+```
+
+## Build from Source
 ```bash
 cargo build --release
-# Binary is at ./target/release/adb-share
+./install.sh
 ```
 
 ## Usage

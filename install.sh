@@ -10,6 +10,7 @@ set -euo pipefail
 #   ADB_SHARE_URL=https://.../adb-share ./install.sh  # Download from a direct URL
 
 APP_NAME="adb-share"
+DEFAULT_REPO="zenzer0s/adb-share"
 INSTALL_DIR="${ADB_SHARE_INSTALL_DIR:-$HOME/.local/bin}"
 USE_SUDO=0
 
@@ -69,7 +70,10 @@ install_binary() {
   fi
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+fi
 ARCH="$(detect_arch)"
 TMP_BIN=""
 trap 'rm -f "$TMP_BIN"' EXIT
@@ -81,30 +85,24 @@ if [ -n "${ADB_SHARE_URL:-}" ]; then
   echo "Downloading from $ADB_SHARE_URL..."
   download_file "$ADB_SHARE_URL" "$TMP_BIN"
   install_binary "$TMP_BIN"
-elif [ -n "${ADB_SHARE_REPO:-}" ]; then
+elif [ -n "$SCRIPT_DIR" ] && [ -x "$SCRIPT_DIR/target/x86_64-unknown-linux-musl/release/$APP_NAME" ] && [ "$ARCH" = "x86_64" ]; then
+  echo "Using local static musl release binary..."
+  install_binary "$SCRIPT_DIR/target/x86_64-unknown-linux-musl/release/$APP_NAME"
+elif [ -n "$SCRIPT_DIR" ] && [ -x "$SCRIPT_DIR/target/release/$APP_NAME" ]; then
+  echo "Using local release binary..."
+  install_binary "$SCRIPT_DIR/target/release/$APP_NAME"
+else
+  REPO="${ADB_SHARE_REPO:-$DEFAULT_REPO}"
   VERSION="${ADB_SHARE_VERSION:-latest}"
   if [ "$VERSION" = "latest" ]; then
-    URL="https://github.com/${ADB_SHARE_REPO}/releases/latest/download/${APP_NAME}-linux-${ARCH}"
+    URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}-linux-${ARCH}"
   else
-    URL="https://github.com/${ADB_SHARE_REPO}/releases/download/${VERSION}/${APP_NAME}-linux-${ARCH}"
+    URL="https://github.com/${REPO}/releases/download/${VERSION}/${APP_NAME}-linux-${ARCH}"
   fi
   TMP_BIN="$(mktemp)"
   echo "Downloading $URL..."
   download_file "$URL" "$TMP_BIN"
   install_binary "$TMP_BIN"
-elif [ -x "$SCRIPT_DIR/target/x86_64-unknown-linux-musl/release/$APP_NAME" ] && [ "$ARCH" = "x86_64" ]; then
-  echo "Using local static musl release binary..."
-  install_binary "$SCRIPT_DIR/target/x86_64-unknown-linux-musl/release/$APP_NAME"
-elif [ -x "$SCRIPT_DIR/target/release/$APP_NAME" ]; then
-  echo "Using local release binary..."
-  install_binary "$SCRIPT_DIR/target/release/$APP_NAME"
-elif [ -f "$SCRIPT_DIR/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
-  echo "No prebuilt binary found; building release binary with cargo..."
-  (cd "$SCRIPT_DIR" && cargo build --release)
-  install_binary "$SCRIPT_DIR/target/release/$APP_NAME"
-else
-  echo "Error: no binary found and no ADB_SHARE_REPO / ADB_SHARE_URL provided." >&2
-  exit 1
 fi
 
 echo ""
