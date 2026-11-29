@@ -10,8 +10,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+use crate::fastboot;
 use crate::ticket::{AuthToken, ShareTicket, generate_token};
-use crate::{ALPN, AUTH_DENIED, AUTH_OK};
+use crate::{ALPN, AUTH_DENIED, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -178,10 +179,28 @@ async fn handle_connection(conn: Connection, adb_addr: String) -> Result<()> {
 
         let adb_addr = adb_addr.clone();
         tokio::spawn(async move {
-            if let Err(e) = proxy_stream_to_adb(send, recv, &adb_addr).await {
-                debug!("stream proxy ended: {e:#}");
+            if let Err(e) = dispatch_stream(send, recv, &adb_addr).await {
+                debug!("stream ended: {e:#}");
             }
         });
+    }
+}
+
+async fn dispatch_stream(
+    quic_send: SendStream,
+    mut quic_recv: RecvStream,
+    adb_addr: &str,
+) -> Result<()> {
+    let mut tag = [0u8; 1];
+    quic_recv
+        .read_exact(&mut tag)
+        .await
+        .context("failed to read stream service tag")?;
+
+    match tag[0] {
+        STREAM_ADB => proxy_stream_to_adb(quic_send, quic_recv, adb_addr).await,
+        STREAM_FASTBOOT => fastboot::handle_fastboot_stream(quic_send, quic_recv).await,
+        other => bail!("unknown stream service tag: {other}"),
     }
 }
 

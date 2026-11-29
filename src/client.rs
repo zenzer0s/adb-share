@@ -8,7 +8,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::ticket::{AuthToken, ShareTicket};
-use crate::{ALPN, AUTH_OK};
+use crate::{ALPN, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
@@ -18,12 +18,23 @@ enum AuthError {
     Transport(anyhow::Error),
 }
 
-pub async fn run_client(ticket_str: String, listen_addr: String, auto_reconnect: bool) -> Result<()> {
+pub async fn run_client(
+    ticket_str: String,
+    listen_addr: String,
+    fastboot_listen_addr: String,
+    auto_reconnect: bool,
+) -> Result<()> {
     let ticket = ShareTicket::decode(&ticket_str)?;
 
-    let listener = TcpListener::bind(&listen_addr)
+    let adb_listener = TcpListener::bind(&listen_addr)
         .await
-        .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"))?;
+        .with_context(|| format!("failed to bind local ADB listener on {listen_addr}"))?;
+
+    let fastboot_listener = TcpListener::bind(&fastboot_listen_addr)
+        .await
+        .with_context(|| {
+            format!("failed to bind local Fastboot listener on {fastboot_listen_addr}")
+        })?;
 
     let endpoint = Endpoint::builder(presets::N0)
         .bind()
@@ -43,9 +54,10 @@ pub async fn run_client(ticket_str: String, listen_addr: String, auto_reconnect:
                     println!(
                         "Authenticated and connected to remote ADB host! (handshake: {handshake_ms}ms)"
                     );
-                    println!("Listening locally on: {listen_addr}");
+                    println!("ADB listening on:      {listen_addr}");
+                    println!("Fastboot listening on: {fastboot_listen_addr}");
                     println!();
-                    println!("You can now run adb commands, for example:");
+                    println!("Examples:");
                     if let Some((_, port)) = listen_addr.rsplit_once(':') {
                         if port == "5037" {
                             println!("  adb devices");
@@ -53,6 +65,7 @@ pub async fn run_client(ticket_str: String, listen_addr: String, auto_reconnect:
                             println!("  adb -P {port} devices");
                         }
                     }
+                    println!("  fastboot -s tcp:{fastboot_listen_addr} getvar product");
                     println!();
                     println!("Press Ctrl+C to disconnect.");
                 } else {
@@ -81,7 +94,7 @@ pub async fn run_client(ticket_str: String, listen_addr: String, auto_reconnect:
             }
         };
 
-        let should_exit = serve_connection(&listener, &conn).await?;
+        let should_exit = serve_connection(&adb_listener, &fastboot_listener, &conn).await?;
         conn.close(0u32.into(), b"client shutdown");
 
         if should_exit || !auto_reconnect {
@@ -120,7 +133,11 @@ async fn connect_and_auth(
 }
 
 /// Returns `Ok(true)` if user pressed Ctrl+C, `Ok(false)` if the host connection closed.
-async fn serve_connection(listener: &TcpListener, conn: &Connection) -> Result<bool> {
+async fn serve_connection(
+    adb_listener: &TcpListener,
+    fastboot_listener: &TcpListener,
+    conn: &Connection,
+) -> Result<bool> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
@@ -130,13 +147,23 @@ async fn serve_connection(listener: &TcpListener, conn: &Connection) -> Result<b
             _ = conn.closed() => {
                 return Ok(false);
             }
-            accepted = listener.accept() => {
-                let (tcp, peer) = accepted.context("failed to accept local TCP connection")?;
-                debug!("accepted local connection from {peer}");
+            accepted = adb_listener.accept() => {
+                let (tcp, peer) = accepted.context("failed to accept local ADB connection")?;
+                debug!("accepted local ADB connection from {peer}");
                 let conn = conn.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = proxy_tcp_to_quic(tcp, conn).await {
-                        debug!("local stream {peer} ended: {e:#}");
+                    if let Err(e) = proxy_tcp_to_quic(tcp, conn, STREAM_ADB).await {
+                        debug!("local ADB stream {peer} ended: {e:#}");
+                    }
+                });
+            }
+            accepted = fastboot_listener.accept() => {
+                let (tcp, peer) = accepted.context("failed to accept local Fastboot connection")?;
+                debug!("accepted local Fastboot connection from {peer}");
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = proxy_tcp_to_quic(tcp, conn, STREAM_FASTBOOT).await {
+                        debug!("local Fastboot stream {peer} ended: {e:#}");
                     }
                 });
             }
@@ -178,12 +205,17 @@ async fn authenticate(conn: &Connection, token: &AuthToken) -> std::result::Resu
     Ok(())
 }
 
-async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection) -> Result<()> {
+async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let (mut quic_send, mut quic_recv) = conn
         .open_bi()
         .await
         .context("failed to open bidirectional QUIC stream")?;
+
+    quic_send
+        .write_all(&[service_tag])
+        .await
+        .context("failed to write stream service tag")?;
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 

@@ -1,4 +1,5 @@
 mod client;
+mod fastboot;
 mod host;
 mod ticket;
 
@@ -9,6 +10,8 @@ use tracing_subscriber::EnvFilter;
 pub const ALPN: &[u8] = b"adb-share/2";
 pub const AUTH_OK: u8 = 1;
 pub const AUTH_DENIED: u8 = 0;
+pub const STREAM_ADB: u8 = 1;
+pub const STREAM_FASTBOOT: u8 = 2;
 
 #[derive(Parser)]
 #[command(
@@ -42,6 +45,10 @@ enum Commands {
         #[arg(short, long, default_value = "127.0.0.1:5037")]
         listen: String,
 
+        /// Local address to listen on for Fastboot-over-TCP clients (`fastboot -s tcp:...`)
+        #[arg(long, default_value = "127.0.0.1:5554")]
+        fastboot_listen: String,
+
         /// Disable automatic reconnect if the connection drops
         #[arg(long, default_value_t = false)]
         no_reconnect: bool,
@@ -66,7 +73,8 @@ async fn main() -> Result<()> {
         Commands::Connect {
             ticket,
             listen,
+            fastboot_listen,
             no_reconnect,
-        } => client::run_client(ticket, listen, !no_reconnect).await,
+        } => client::run_client(ticket, listen, fastboot_listen, !no_reconnect).await,
     }
 }
