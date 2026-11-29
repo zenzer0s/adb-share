@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Share your local ADB server and print an authenticated connection ticket
+    /// Share your local ADB & Fastboot devices with a 6-character code
     Host {
         /// Local ADB server address to forward to
         #[arg(long, default_value = "127.0.0.1:5037")]
@@ -35,11 +35,15 @@ enum Commands {
         /// Maximum concurrent remote clients (0 = unlimited)
         #[arg(long, default_value_t = 0)]
         max_clients: usize,
+
+        /// Also print the full offline `adb2:...` ticket
+        #[arg(long, default_value_t = false)]
+        ticket: bool,
     },
-    /// Connect to a remote adb-share host using a ticket
+    /// Connect to a remote adb-share host using a 6-char code or full ticket
     Connect {
-        /// Share ticket printed by `adb-share host`
-        ticket: String,
+        /// 6-character code (e.g. K7m2X9) or full `adb2:...` ticket
+        code: String,
 
         /// Local address to listen on for ADB clients
         #[arg(short, long, default_value = "127.0.0.1:5037")]
@@ -72,12 +76,13 @@ async fn main() -> Result<()> {
         Commands::Host {
             adb_addr,
             max_clients,
-        } => host::run_host(adb_addr, max_clients).await,
-        Commands::Connect {
             ticket,
+        } => host::run_host(adb_addr, max_clients, ticket).await,
+        Commands::Connect {
+            code,
             listen,
             fastboot_listen,
             no_reconnect,
-        } => client::run_client(ticket, listen, fastboot_listen, !no_reconnect).await,
+        } => client::run_client(code, listen, fastboot_listen, !no_reconnect).await,
     }
 }

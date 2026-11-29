@@ -24,7 +24,7 @@ pub async fn run_client(
     fastboot_listen_addr: String,
     auto_reconnect: bool,
 ) -> Result<()> {
-    let ticket = ShareTicket::decode(&ticket_str)?;
+    let ticket = ShareTicket::parse_code_or_ticket(&ticket_str)?;
 
     let adb_listener = TcpListener::bind(&listen_addr)
         .await

@@ -11,7 +11,7 @@ use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
 use crate::fastboot;
-use crate::ticket::{AuthToken, ShareTicket, generate_token};
+use crate::ticket::{AuthToken, ShareTicket, derive_from_code, generate_short_code};
 use crate::{ALPN, AUTH_DENIED, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -26,10 +26,14 @@ impl Drop for ClientGuard {
     }
 }
 
-pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
+pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -> Result<()> {
     ensure_local_adb(&adb_addr).await;
 
+    let code = generate_short_code();
+    let (secret_key, token) = derive_from_code(&code);
+
     let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(secret_key)
         .alpns(vec![ALPN.to_vec()])
         .bind()
         .await
@@ -37,9 +41,6 @@ pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
 
     endpoint.online().await;
 
-    let token = generate_token();
-    let addr = endpoint.addr();
-    let ticket = ShareTicket::new(addr, token).encode()?;
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     println!("adb-share host ready (ADB: {adb_addr}, Fastboot: USB)");
@@ -47,8 +48,15 @@ pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
         println!("Max clients: {max_clients}");
     }
     println!();
+    println!("Code: {code}");
     println!("Run on remote machine:");
-    println!("  adb-share connect {ticket}");
+    println!("  adb-share connect {code}");
+    if show_ticket {
+        let ticket = ShareTicket::new(endpoint.addr(), token).encode()?;
+        println!();
+        println!("Full ticket:");
+        println!("  {ticket}");
+    }
     println!();
     println!("Press Ctrl+C to stop.");
 
