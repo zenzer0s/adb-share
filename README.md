@@ -1,8 +1,11 @@
 # adb-share
 
-Use your USB-connected Android phone from any other machine — cloud VPS, remote laptop, or AI agent — over a direct P2P connection.
+Access an Android phone plugged into your PC via USB from anywhere — with just a 6-character code.
 
-No VPN. No port forwarding. No copying ROM images back and forth. Just a 6-character code.
+* **PC (USB connected) → Cloud VPS:** Build custom ROMs or apps on a cloud VPS and run `adb` / `fastboot flash` directly to the phone on your desk.
+* **PC (USB connected) → Another Remote PC:** Let a teammate, friend, or remote AI agent debug or flash your USB-connected phone from any network.
+
+No VPN. No port forwarding. No copying ROM images back and forth.
 
 ## Install
 
