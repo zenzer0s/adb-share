@@ -76,3 +76,7 @@ Press `Ctrl+C` on your laptop whenever you want to stop sharing.
 cargo build --release
 ./install.sh
 ```
+
+## How It Works
+
+See [docs/how-it-works.md](docs/how-it-works.md) for a simple explanation and diagram.
