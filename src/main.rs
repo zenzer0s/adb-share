@@ -6,7 +6,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-pub const ALPN: &[u8] = b"adb-share/1";
+pub const ALPN: &[u8] = b"adb-share/2";
+pub const AUTH_OK: u8 = 1;
+pub const AUTH_DENIED: u8 = 0;
 
 #[derive(Parser)]
 #[command(
@@ -21,11 +23,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Share your local ADB server and print a connection ticket
+    /// Share your local ADB server and print an authenticated connection ticket
     Host {
         /// Local ADB server address to forward to
         #[arg(long, default_value = "127.0.0.1:5037")]
         adb_addr: String,
+
+        /// Maximum concurrent remote clients (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        max_clients: usize,
     },
     /// Connect to a remote adb-share host using a ticket
     Connect {
@@ -49,7 +55,10 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Host { adb_addr } => host::run_host(adb_addr).await,
+        Commands::Host {
+            adb_addr,
+            max_clients,
+        } => host::run_host(adb_addr, max_clients).await,
         Commands::Connect { ticket, listen } => client::run_client(ticket, listen).await,
     }
 }

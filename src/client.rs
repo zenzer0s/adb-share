@@ -1,12 +1,12 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, presets};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
-use crate::ALPN;
-use crate::ticket::ShareTicket;
+use crate::ticket::{AuthToken, ShareTicket};
+use crate::{ALPN, AUTH_OK};
 
 pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
     let ticket = ShareTicket::decode(&ticket_str)?;
@@ -22,11 +22,13 @@ pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
         .await
         .context("failed to connect to host")?;
 
+    authenticate(&conn, &ticket.token).await?;
+
     let listener = TcpListener::bind(&listen_addr)
         .await
         .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"))?;
 
-    println!("Connected to remote ADB host!");
+    println!("Authenticated and connected to remote ADB host!");
     println!("Listening locally on: {listen_addr}");
     println!();
     println!("You can now run adb commands, for example:");
@@ -65,6 +67,29 @@ pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
 
     conn.close(0u32.into(), b"client shutdown");
     endpoint.close().await;
+    Ok(())
+}
+
+pub async fn authenticate(conn: &Connection, token: &AuthToken) -> Result<()> {
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .context("failed to open auth handshake stream")?;
+
+    send.write_all(token)
+        .await
+        .context("failed to send auth token")?;
+    let _ = send.finish();
+
+    let mut status = [0u8; 1];
+    recv.read_exact(&mut status)
+        .await
+        .context("host closed connection during authentication")?;
+
+    if status[0] != AUTH_OK {
+        bail!("authentication rejected by host (invalid token)");
+    }
+
     Ok(())
 }
 

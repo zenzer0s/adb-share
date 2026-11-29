@@ -1,14 +1,31 @@
-use anyhow::{Context, Result};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, RecvStream, SendStream, presets};
+use subtle::ConstantTimeEq;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
-use crate::ALPN;
-use crate::ticket::ShareTicket;
+use crate::ticket::{AuthToken, ShareTicket, generate_token};
+use crate::{ALPN, AUTH_DENIED, AUTH_OK};
 
-pub async fn run_host(adb_addr: String) -> Result<()> {
+const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct ClientGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ClientGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -17,13 +34,18 @@ pub async fn run_host(adb_addr: String) -> Result<()> {
 
     endpoint.online().await;
 
+    let token = generate_token();
     let addr = endpoint.addr();
-    let ticket = ShareTicket::new(addr).encode()?;
+    let ticket = ShareTicket::new(addr, token).encode()?;
+    let active_clients = Arc::new(AtomicUsize::new(0));
 
     println!("adb-share host is running!");
     println!("Forwarding to local ADB at: {adb_addr}");
+    if max_clients > 0 {
+        println!("Max concurrent clients: {max_clients}");
+    }
     println!();
-    println!("Share this ticket with a remote user or AI agent:");
+    println!("Share this ticket with a remote user or AI agent (contains secret auth token):");
     println!("  {ticket}");
     println!();
     println!("On the remote machine, run:");
@@ -42,11 +64,36 @@ pub async fn run_host(adb_addr: String) -> Result<()> {
                     break;
                 };
                 let adb_addr = adb_addr.clone();
+                let active_clients = active_clients.clone();
                 tokio::spawn(async move {
                     match incoming.await {
                         Ok(conn) => {
                             let remote = conn.remote_id();
-                            info!("client connected: {remote}");
+
+                            if let Err(e) = verify_client_auth(&conn, &token).await {
+                                warn!("rejected unauthenticated client {remote}: {e:#}");
+                                conn.close(1u32.into(), b"unauthorized");
+                                return;
+                            }
+
+                            if max_clients > 0 {
+                                let prev = active_clients.fetch_add(1, Ordering::SeqCst);
+                                if prev >= max_clients {
+                                    active_clients.fetch_sub(1, Ordering::SeqCst);
+                                    warn!("rejected client {remote}: max_clients ({max_clients}) reached");
+                                    conn.close(2u32.into(), b"max clients reached");
+                                    return;
+                                }
+                            } else {
+                                active_clients.fetch_add(1, Ordering::SeqCst);
+                            }
+
+                            let _guard = ClientGuard {
+                                active: active_clients.clone(),
+                            };
+                            let count = active_clients.load(Ordering::SeqCst);
+                            info!("client authenticated: {remote} (active: {count})");
+
                             if let Err(e) = handle_connection(conn, adb_addr).await {
                                 warn!("connection {remote} ended with error: {e:#}");
                             } else {
@@ -64,6 +111,29 @@ pub async fn run_host(adb_addr: String) -> Result<()> {
 
     endpoint.close().await;
     Ok(())
+}
+
+pub async fn verify_client_auth(conn: &Connection, expected: &AuthToken) -> Result<()> {
+    let (mut send, mut recv) = tokio::time::timeout(AUTH_TIMEOUT, conn.accept_bi())
+        .await
+        .context("auth handshake timed out waiting for stream")?
+        .context("failed to accept auth stream")?;
+
+    let mut received = [0u8; 32];
+    tokio::time::timeout(AUTH_TIMEOUT, recv.read_exact(&mut received))
+        .await
+        .context("auth handshake timed out reading token")?
+        .context("failed to read auth token")?;
+
+    if bool::from(expected.ct_eq(&received)) {
+        send.write_all(&[AUTH_OK]).await?;
+        let _ = send.finish();
+        Ok(())
+    } else {
+        let _ = send.write_all(&[AUTH_DENIED]).await;
+        let _ = send.finish();
+        bail!("invalid auth token");
+    }
 }
 
 async fn handle_connection(conn: Connection, adb_addr: String) -> Result<()> {
