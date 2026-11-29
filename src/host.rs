@@ -26,6 +26,8 @@ impl Drop for ClientGuard {
 }
 
 pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
+    ensure_local_adb(&adb_addr).await;
+
     let endpoint = Endpoint::builder(presets::N0)
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -111,6 +113,33 @@ pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
 
     endpoint.close().await;
     Ok(())
+}
+
+async fn ensure_local_adb(adb_addr: &str) {
+    if TcpStream::connect(adb_addr).await.is_ok() {
+        return;
+    }
+
+    if adb_addr == "127.0.0.1:5037" || adb_addr == "localhost:5037" {
+        info!("local ADB server not running at {adb_addr}, starting `adb start-server`...");
+        match tokio::process::Command::new("adb")
+            .arg("start-server")
+            .status()
+            .await
+        {
+            Ok(status) if status.success() => {
+                info!("local ADB server started successfully");
+            }
+            Ok(status) => {
+                warn!("`adb start-server` exited with {status}; continuing anyway");
+            }
+            Err(e) => {
+                warn!("could not run `adb start-server` ({e}); make sure ADB is running at {adb_addr}");
+            }
+        }
+    } else {
+        warn!("could not reach ADB at {adb_addr} yet; will retry on incoming connections");
+    }
 }
 
 pub async fn verify_client_auth(conn: &Connection, expected: &AuthToken) -> Result<()> {

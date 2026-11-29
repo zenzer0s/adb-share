@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use anyhow::{Context, Result, bail};
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, presets};
@@ -17,18 +19,33 @@ pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
         .context("failed to bind iroh endpoint")?;
 
     info!("connecting to host {}...", ticket.addr.id);
-    let conn = endpoint
-        .connect(ticket.addr, ALPN)
-        .await
-        .context("failed to connect to host")?;
+    let conn = match endpoint.connect(ticket.addr, ALPN).await {
+        Ok(c) => c,
+        Err(e) => {
+            endpoint.close().await;
+            return Err(e).context("failed to connect to host");
+        }
+    };
 
-    authenticate(&conn, &ticket.token).await?;
+    let auth_start = Instant::now();
+    if let Err(e) = authenticate(&conn, &ticket.token).await {
+        conn.close(1u32.into(), b"auth failed");
+        endpoint.close().await;
+        return Err(e);
+    }
+    let handshake_ms = auth_start.elapsed().as_millis();
 
-    let listener = TcpListener::bind(&listen_addr)
-        .await
-        .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"))?;
+    let listener = match TcpListener::bind(&listen_addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            conn.close(0u32.into(), b"bind failed");
+            endpoint.close().await;
+            return Err(e)
+                .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"));
+        }
+    };
 
-    println!("Authenticated and connected to remote ADB host!");
+    println!("Authenticated and connected to remote ADB host! (handshake: {handshake_ms}ms)");
     println!("Listening locally on: {listen_addr}");
     println!();
     println!("You can now run adb commands, for example:");
