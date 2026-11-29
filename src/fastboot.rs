@@ -55,12 +55,14 @@ impl FastbootUsb {
                                 .claim_interface(iface_num)
                                 .await
                                 .context("failed to claim USB fastboot interface")?;
-                            let bulk_out = interface
+                            let mut bulk_out = interface
                                 .endpoint::<Bulk, Out>(out_addr)
                                 .context("failed to open USB bulk-OUT endpoint")?;
-                            let bulk_in = interface
+                            let mut bulk_in = interface
                                 .endpoint::<Bulk, In>(in_addr)
                                 .context("failed to open USB bulk-IN endpoint")?;
+                            let _ = bulk_out.clear_halt().await;
+                            let _ = bulk_in.clear_halt().await;
 
                             info!(
                                 "opened USB fastboot device (vid={:04x}, pid={:04x}, iface={iface_num})",
@@ -95,7 +97,8 @@ impl FastbootUsb {
     }
 
     async fn read_response(&mut self) -> Result<Vec<u8>> {
-        let buf = self.bulk_in.allocate(256);
+        let buf_len = self.bulk_in.max_packet_size().max(512);
+        let buf = self.bulk_in.allocate(buf_len);
         self.bulk_in.submit(buf);
         let completion = self.bulk_in.next_complete().await;
         completion
@@ -172,10 +175,12 @@ pub async fn handle_fastboot_stream(
     while let Some(cmd) = read_tcp_frame(&mut quic_recv).await? {
         debug!("fastboot cmd: {}", String::from_utf8_lossy(&cmd));
         usb.write_all(&cmd).await?;
+        debug!("fastboot cmd written to USB");
 
         // Read USB responses until OKAY or FAIL
         loop {
             let resp = usb.read_response().await?;
+            debug!("fastboot resp: {}", String::from_utf8_lossy(&resp));
             write_tcp_frame(&mut quic_send, &resp).await?;
 
             if resp.starts_with(b"OKAY") || resp.starts_with(b"FAIL") {
