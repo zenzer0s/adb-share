@@ -41,6 +41,10 @@ enum Commands {
         /// Local address to listen on for ADB clients
         #[arg(short, long, default_value = "127.0.0.1:5037")]
         listen: String,
+
+        /// Disable automatic reconnect if the connection drops
+        #[arg(long, default_value_t = false)]
+        no_reconnect: bool,
     },
 }
 
@@ -59,6 +63,10 @@ async fn main() -> Result<()> {
             adb_addr,
             max_clients,
         } => host::run_host(adb_addr, max_clients).await,
-        Commands::Connect { ticket, listen } => client::run_client(ticket, listen).await,
+        Commands::Connect {
+            ticket,
+            listen,
+            no_reconnect,
+        } => client::run_client(ticket, listen, !no_reconnect).await,
     }
 }

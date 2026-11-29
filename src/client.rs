@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use iroh::Endpoint;
@@ -10,64 +10,125 @@ use tracing::{debug, info, warn};
 use crate::ticket::{AuthToken, ShareTicket};
 use crate::{ALPN, AUTH_OK};
 
-pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
+const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+enum AuthError {
+    Rejected,
+    Transport(anyhow::Error),
+}
+
+pub async fn run_client(ticket_str: String, listen_addr: String, auto_reconnect: bool) -> Result<()> {
     let ticket = ShareTicket::decode(&ticket_str)?;
+
+    let listener = TcpListener::bind(&listen_addr)
+        .await
+        .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"))?;
 
     let endpoint = Endpoint::builder(presets::N0)
         .bind()
         .await
         .context("failed to bind iroh endpoint")?;
 
-    info!("connecting to host {}...", ticket.addr.id);
-    let conn = match endpoint.connect(ticket.addr, ALPN).await {
-        Ok(c) => c,
-        Err(e) => {
-            endpoint.close().await;
-            return Err(e).context("failed to connect to host");
+    let mut backoff = INITIAL_BACKOFF;
+    let mut first_connect = true;
+
+    loop {
+        info!("connecting to host {}...", ticket.addr.id);
+        let conn = match connect_and_auth(&endpoint, &ticket).await {
+            Ok((conn, handshake_ms)) => {
+                backoff = INITIAL_BACKOFF;
+                if first_connect {
+                    first_connect = false;
+                    println!(
+                        "Authenticated and connected to remote ADB host! (handshake: {handshake_ms}ms)"
+                    );
+                    println!("Listening locally on: {listen_addr}");
+                    println!();
+                    println!("You can now run adb commands, for example:");
+                    if let Some((_, port)) = listen_addr.rsplit_once(':') {
+                        if port == "5037" {
+                            println!("  adb devices");
+                        } else {
+                            println!("  adb -P {port} devices");
+                        }
+                    }
+                    println!();
+                    println!("Press Ctrl+C to disconnect.");
+                } else {
+                    println!("Reconnected to remote ADB host! (handshake: {handshake_ms}ms)");
+                }
+                conn
+            }
+            Err(AuthError::Rejected) => {
+                endpoint.close().await;
+                bail!("authentication rejected by host (invalid token)");
+            }
+            Err(AuthError::Transport(e)) => {
+                if !auto_reconnect {
+                    endpoint.close().await;
+                    return Err(e);
+                }
+                warn!(
+                    "connection failed ({e:#}); retrying in {}s...",
+                    backoff.as_secs()
+                );
+                if wait_or_ctrl_c(backoff).await {
+                    break;
+                }
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+                continue;
+            }
+        };
+
+        let should_exit = serve_connection(&listener, &conn).await?;
+        conn.close(0u32.into(), b"client shutdown");
+
+        if should_exit || !auto_reconnect {
+            break;
         }
-    };
+
+        warn!(
+            "connection to host lost; reconnecting in {}s...",
+            backoff.as_secs()
+        );
+        if wait_or_ctrl_c(backoff).await {
+            break;
+        }
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+
+    endpoint.close().await;
+    Ok(())
+}
+
+async fn connect_and_auth(
+    endpoint: &Endpoint,
+    ticket: &ShareTicket,
+) -> std::result::Result<(Connection, u128), AuthError> {
+    let conn = endpoint
+        .connect(ticket.addr.clone(), ALPN)
+        .await
+        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("failed to connect to host")))?;
 
     let auth_start = Instant::now();
     if let Err(e) = authenticate(&conn, &ticket.token).await {
         conn.close(1u32.into(), b"auth failed");
-        endpoint.close().await;
         return Err(e);
     }
-    let handshake_ms = auth_start.elapsed().as_millis();
+    Ok((conn, auth_start.elapsed().as_millis()))
+}
 
-    let listener = match TcpListener::bind(&listen_addr).await {
-        Ok(l) => l,
-        Err(e) => {
-            conn.close(0u32.into(), b"bind failed");
-            endpoint.close().await;
-            return Err(e)
-                .with_context(|| format!("failed to bind local TCP listener on {listen_addr}"));
-        }
-    };
-
-    println!("Authenticated and connected to remote ADB host! (handshake: {handshake_ms}ms)");
-    println!("Listening locally on: {listen_addr}");
-    println!();
-    println!("You can now run adb commands, for example:");
-    if let Some((_, port)) = listen_addr.rsplit_once(':') {
-        if port == "5037" {
-            println!("  adb devices");
-        } else {
-            println!("  adb -P {port} devices");
-        }
-    }
-    println!();
-    println!("Press Ctrl+C to disconnect.");
-
+/// Returns `Ok(true)` if user pressed Ctrl+C, `Ok(false)` if the host connection closed.
+async fn serve_connection(listener: &TcpListener, conn: &Connection) -> Result<bool> {
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 info!("disconnecting...");
-                break;
+                return Ok(true);
             }
             _ = conn.closed() => {
-                warn!("connection to host closed");
-                break;
+                return Ok(false);
             }
             accepted = listener.accept() => {
                 let (tcp, peer) = accepted.context("failed to accept local TCP connection")?;
@@ -81,30 +142,37 @@ pub async fn run_client(ticket_str: String, listen_addr: String) -> Result<()> {
             }
         }
     }
-
-    conn.close(0u32.into(), b"client shutdown");
-    endpoint.close().await;
-    Ok(())
 }
 
-pub async fn authenticate(conn: &Connection, token: &AuthToken) -> Result<()> {
+/// Sleeps for `delay` or returns `true` immediately on Ctrl+C.
+async fn wait_or_ctrl_c(delay: Duration) -> bool {
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {
+            info!("cancelled reconnect");
+            true
+        }
+        _ = tokio::time::sleep(delay) => false,
+    }
+}
+
+async fn authenticate(conn: &Connection, token: &AuthToken) -> std::result::Result<(), AuthError> {
     let (mut send, mut recv) = conn
         .open_bi()
         .await
-        .context("failed to open auth handshake stream")?;
+        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("failed to open auth stream")))?;
 
     send.write_all(token)
         .await
-        .context("failed to send auth token")?;
+        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("failed to send auth token")))?;
     let _ = send.finish();
 
     let mut status = [0u8; 1];
     recv.read_exact(&mut status)
         .await
-        .context("host closed connection during authentication")?;
+        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("host closed connection during auth")))?;
 
     if status[0] != AUTH_OK {
-        bail!("authentication rejected by host (invalid token)");
+        return Err(AuthError::Rejected);
     }
 
     Ok(())
