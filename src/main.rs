@@ -1,0 +1,55 @@
+mod client;
+mod host;
+mod ticket;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use tracing_subscriber::EnvFilter;
+
+pub const ALPN: &[u8] = b"adb-share/1";
+
+#[derive(Parser)]
+#[command(
+    name = "adb-share",
+    version,
+    about = "Share local ADB devices globally over P2P (with automatic relay fallback)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Share your local ADB server and print a connection ticket
+    Host {
+        /// Local ADB server address to forward to
+        #[arg(long, default_value = "127.0.0.1:5037")]
+        adb_addr: String,
+    },
+    /// Connect to a remote adb-share host using a ticket
+    Connect {
+        /// Share ticket printed by `adb-share host`
+        ticket: String,
+
+        /// Local address to listen on for ADB clients
+        #[arg(short, long, default_value = "127.0.0.1:5037")]
+        listen: String,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+
+    match cli.command {
+        Commands::Host { adb_addr } => host::run_host(adb_addr).await,
+        Commands::Connect { ticket, listen } => client::run_client(ticket, listen).await,
+    }
+}
