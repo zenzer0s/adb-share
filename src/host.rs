@@ -42,19 +42,15 @@ pub async fn run_host(adb_addr: String, max_clients: usize) -> Result<()> {
     let ticket = ShareTicket::new(addr, token).encode()?;
     let active_clients = Arc::new(AtomicUsize::new(0));
 
-    println!("adb-share host is running!");
-    println!("Forwarding to local ADB at: {adb_addr}");
+    println!("adb-share host ready (ADB: {adb_addr}, Fastboot: USB)");
     if max_clients > 0 {
-        println!("Max concurrent clients: {max_clients}");
+        println!("Max clients: {max_clients}");
     }
     println!();
-    println!("Share this ticket with a remote user or AI agent (contains secret auth token):");
-    println!("  {ticket}");
-    println!();
-    println!("On the remote machine, run:");
+    println!("Run on remote machine:");
     println!("  adb-share connect {ticket}");
     println!();
-    println!("Press Ctrl+C to stop sharing.");
+    println!("Press Ctrl+C to stop.");
 
     loop {
         tokio::select! {
