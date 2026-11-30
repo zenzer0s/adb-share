@@ -9,13 +9,19 @@ No VPN. No port forwarding. No copying ROM images back and forth.
 
 ## Install
 
-Works on any Linux distro:
+**Linux (any distro):**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash
 ```
 
-Want it installed system-wide (`/usr/local/bin`)?
+**Windows (PowerShell):**
+
+```powershell
+irm https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.ps1 | iex
+```
+
+Want it installed system-wide on Linux (`/usr/local/bin`)?
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash -s -- --system

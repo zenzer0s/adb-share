@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin_name: adb-share
+            asset_name: adb-share-linux-x86_64
+          - os: windows-latest
+            bin_name: adb-share.exe
+            asset_name: adb-share-windows-x86_64.exe
+          - os: macos-latest
+            bin_name: adb-share
+            asset_name: adb-share-macos-arm64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Prepare release asset
+        shell: bash
+        run: cp "target/release/${{ matrix.bin_name }}" "${{ matrix.asset_name }}"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset_name }}
+          generate_release_notes: true
