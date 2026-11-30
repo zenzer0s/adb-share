@@ -9,7 +9,7 @@ No VPN. No port forwarding. No copying ROM images back and forth.
 
 ## Install
 
-**Linux (any distro):**
+**Linux & macOS:**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash
@@ -19,12 +19,6 @@ curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh 
 
 ```powershell
 irm https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.ps1 | iex
-```
-
-Want it installed system-wide on Linux (`/usr/local/bin`)?
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/zenzer0s/adb-share/main/install.sh | bash -s -- --system
 ```
 
 ## Quick Start

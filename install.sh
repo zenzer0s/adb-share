@@ -33,12 +33,26 @@ for arg in "$@"; do
   esac
 done
 
+detect_os() {
+  case "$(uname -s)" in
+    Linux)  echo "linux" ;;
+    Darwin) echo "macos" ;;
+    *)
+      echo "Unsupported OS: $(uname -s)" >&2
+      exit 1
+      ;;
+  esac
+}
+
 detect_arch() {
+  local os="$1"
   local arch
   arch="$(uname -m)"
   case "$arch" in
     x86_64|amd64)  echo "x86_64" ;;
-    aarch64|arm64) echo "aarch64" ;;
+    aarch64|arm64)
+      if [ "$os" = "macos" ]; then echo "arm64"; else echo "aarch64"; fi
+      ;;
     *)
       echo "Unsupported architecture: $arch" >&2
       exit 1
@@ -74,11 +88,12 @@ SCRIPT_DIR=""
 if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 fi
-ARCH="$(detect_arch)"
+OS="$(detect_os)"
+ARCH="$(detect_arch "$OS")"
 TMP_BIN=""
 trap 'rm -f "$TMP_BIN"' EXIT
 
-echo "Installing $APP_NAME ($ARCH) to $INSTALL_DIR..."
+echo "Installing $APP_NAME ($OS-$ARCH) to $INSTALL_DIR..."
 
 if [ -n "${ADB_SHARE_URL:-}" ]; then
   TMP_BIN="$(mktemp)"
@@ -95,9 +110,9 @@ else
   REPO="${ADB_SHARE_REPO:-$DEFAULT_REPO}"
   VERSION="${ADB_SHARE_VERSION:-latest}"
   if [ "$VERSION" = "latest" ]; then
-    URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}-linux-${ARCH}"
+    URL="https://github.com/${REPO}/releases/latest/download/${APP_NAME}-${OS}-${ARCH}"
   else
-    URL="https://github.com/${REPO}/releases/download/${VERSION}/${APP_NAME}-linux-${ARCH}"
+    URL="https://github.com/${REPO}/releases/download/${VERSION}/${APP_NAME}-${OS}-${ARCH}"
   fi
   TMP_BIN="$(mktemp)"
   echo "Downloading $URL..."
