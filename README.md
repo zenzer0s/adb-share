@@ -62,17 +62,6 @@ fastboot flashall -w
 
 Press `Ctrl+C` on your laptop whenever you want to stop sharing.
 
-## Useful Options
-
-* **Limit clients:** `adb-share host --max-clients 1`
-* **Custom local ports (if 5037/5554 are already in use):**
-  ```bash
-  adb-share connect K7m2X9 --listen 127.0.0.1:15037 --fastboot-listen 127.0.0.1:15554
-  adb -P 15037 devices
-  fastboot -s tcp:127.0.0.1:15554 getvar product
-  ```
-* **Auto-reconnect:** Enabled by default if your network drops (pass `--no-reconnect` to disable).
-
 ## Build from Source
 
 ```bash
