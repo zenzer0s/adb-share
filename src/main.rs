@@ -1,4 +1,5 @@
 mod client;
+mod compress;
 mod fastboot;
 mod host;
 mod ticket;
@@ -7,7 +8,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
-pub const ALPN: &[u8] = b"adb-share/2";
+pub const ALPN: &[u8] = b"adb-share/3";
 pub const AUTH_OK: u8 = 1;
 pub const AUTH_DENIED: u8 = 0;
 pub const STREAM_ADB: u8 = 1;

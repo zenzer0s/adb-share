@@ -1,16 +1,21 @@
+use std::time::Instant;
+
 use anyhow::{Context, Result, bail};
-use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
+use iroh::endpoint::{RecvStream, SendStream};
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Bulk, Direction, In, Out};
 use nusb::{Endpoint, Interface};
-use tracing::debug;
+use tracing::{debug, info};
+
+use crate::compress::{CompressedReader, write_frame};
 
 const FASTBOOT_HANDSHAKE: &[u8; 4] = b"FB01";
 const USB_CLASS_VENDOR: u8 = 0xFF;
 const USB_SUBCLASS_ADB: u8 = 0x42;
 const USB_PROTOCOL_FASTBOOT: u8 = 0x03;
 const MAX_USB_CHUNK: usize = 1024 * 1024; // 1 MiB
-const MAX_TCP_FRAME: usize = 64 * 1024 * 1024; // 64 MiB safety cap
+const MAX_TCP_FRAME: usize = 64 * 1024 * 1024; // 64 MiB safety cap per TCP frame
+const MAX_RAM_BUFFER: usize = 1024 * 1024 * 1024; // 1 GiB max RAM buffer per fastboot download
 
 struct FastbootUsb {
     _interface: Interface,
@@ -108,12 +113,10 @@ impl FastbootUsb {
     }
 }
 
-async fn read_tcp_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>> {
+async fn read_tcp_frame(recv: &mut CompressedReader<RecvStream>) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 8];
-    match recv.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(ReadExactError::FinishedEarly(_)) => return Ok(None),
-        Err(e) => return Err(e).context("failed to read fastboot TCP frame length"),
+    if !recv.read_exact_or_eof(&mut len_buf).await? {
+        return Ok(None);
     }
 
     let len = u64::from_be_bytes(len_buf) as usize;
@@ -129,29 +132,30 @@ async fn read_tcp_frame(recv: &mut RecvStream) -> Result<Option<Vec<u8>>> {
 }
 
 async fn write_tcp_frame(send: &mut SendStream, payload: &[u8]) -> Result<()> {
-    let len = (payload.len() as u64).to_be_bytes();
-    send.write_all(&len)
-        .await
-        .context("failed to write fastboot TCP frame length")?;
-    send.write_all(payload)
-        .await
-        .context("failed to write fastboot TCP frame payload")?;
+    let mut framed = Vec::with_capacity(8 + payload.len());
+    framed.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    framed.extend_from_slice(payload);
+    write_frame(send, &framed).await?;
     Ok(())
 }
 
-/// Bridges a remote `fastboot -s tcp:...` QUIC stream to the local USB fastboot device.
+/// Bridges a remote `fastboot -s tcp:...` compressed QUIC stream to the local USB fastboot device.
+///
+/// For `download:<hex_size>` commands, buffers 100% of the payload into laptop RAM first before
+/// sending `download:` + data to USB — preventing USB timeouts or partial transfers on slow Wi-Fi.
 pub async fn handle_fastboot_stream(
     mut quic_send: SendStream,
-    mut quic_recv: RecvStream,
+    quic_recv: RecvStream,
 ) -> Result<()> {
+    let mut reader = CompressedReader::new(quic_recv);
+
     // 1. Fastboot TCP handshake: send "FB01" immediately and verify client's "FB01"
-    quic_send
-        .write_all(FASTBOOT_HANDSHAKE)
+    write_frame(&mut quic_send, FASTBOOT_HANDSHAKE)
         .await
         .context("failed to send fastboot TCP handshake")?;
 
     let mut hs = [0u8; 4];
-    quic_recv
+    reader
         .read_exact(&mut hs)
         .await
         .context("failed to read fastboot TCP handshake")?;
@@ -162,7 +166,7 @@ pub async fn handle_fastboot_stream(
     let mut usb = match FastbootUsb::open_first().await {
         Ok(usb) => usb,
         Err(e) => {
-            if let Ok(Some(_)) = read_tcp_frame(&mut quic_recv).await {
+            if let Ok(Some(_)) = read_tcp_frame(&mut reader).await {
                 let msg = format!("FAIL{e}");
                 let _ = write_tcp_frame(&mut quic_send, msg.as_bytes()).await;
             }
@@ -172,8 +176,31 @@ pub async fn handle_fastboot_stream(
     };
 
     // 2. Command/Response loop
-    while let Some(cmd) = read_tcp_frame(&mut quic_recv).await? {
+    while let Some(cmd) = read_tcp_frame(&mut reader).await? {
         debug!("fastboot cmd: {}", String::from_utf8_lossy(&cmd));
+
+        // Intercept `download:<hex_size>` to buffer 100% into laptop RAM before touching USB!
+        if let Some(hex_bytes) = cmd.strip_prefix(b"download:") {
+            let hex_str = std::str::from_utf8(hex_bytes)
+                .context("invalid UTF-8 in download length")?
+                .trim();
+            if let Ok(total_size) = usize::from_str_radix(hex_str, 16) {
+                if total_size <= MAX_RAM_BUFFER {
+                    handle_ram_buffered_download(
+                        &mut usb,
+                        &mut quic_send,
+                        &mut reader,
+                        &cmd,
+                        hex_str,
+                        total_size,
+                    )
+                    .await?;
+                    continue;
+                }
+            }
+        }
+
+        // Standard command pass-through
         usb.write_all(&cmd).await?;
         debug!("fastboot cmd written to USB");
 
@@ -191,18 +218,16 @@ pub async fn handle_fastboot_stream(
                     .trim();
                 let mut remaining = usize::from_str_radix(hex_str, 16)
                     .with_context(|| format!("invalid hex DATA length: {hex_str}"))?;
-                debug!("fastboot DATA phase: {remaining} bytes");
+                debug!("fastboot streaming DATA phase: {remaining} bytes");
 
                 while remaining > 0 {
-                    let Some(chunk) = read_tcp_frame(&mut quic_recv).await? else {
+                    let Some(chunk) = read_tcp_frame(&mut reader).await? else {
                         bail!("client disconnected during fastboot DATA transfer");
                     };
                     usb.write_all(&chunk).await?;
                     remaining = remaining.saturating_sub(chunk.len());
                 }
-                // After DATA finishes, continue reading OKAY/FAIL from USB
             } else if resp.starts_with(b"INFO") || resp.starts_with(b"TEXT") {
-                // Informational message; keep reading responses
                 continue;
             } else {
                 bail!(
@@ -214,5 +239,60 @@ pub async fn handle_fastboot_stream(
     }
 
     let _ = quic_send.finish();
+    Ok(())
+}
+
+async fn handle_ram_buffered_download(
+    usb: &mut FastbootUsb,
+    quic_send: &mut SendStream,
+    reader: &mut CompressedReader<RecvStream>,
+    cmd: &[u8],
+    hex_str: &str,
+    total_size: usize,
+) -> Result<()> {
+    let mb = total_size as f64 / (1024.0 * 1024.0);
+    info!("buffering fastboot image into laptop RAM ({mb:.1} MiB)...");
+    let dl_start = Instant::now();
+
+    // Tell remote fastboot client to start sending data into our laptop RAM
+    let data_reply = format!("DATA{hex_str}");
+    write_tcp_frame(quic_send, data_reply.as_bytes()).await?;
+
+    let mut ram_buf = Vec::with_capacity(total_size);
+    while ram_buf.len() < total_size {
+        let Some(chunk) = read_tcp_frame(reader).await? else {
+            bail!("client disconnected while buffering fastboot download into RAM (phone untouched)");
+        };
+        ram_buf.extend_from_slice(&chunk);
+    }
+
+    let dl_secs = dl_start.elapsed().as_secs_f64();
+    info!("buffered {mb:.1} MiB in {dl_secs:.2}s — sending to phone over USB...");
+
+    // Now talk to the USB bootloader at full USB speed!
+    let usb_start = Instant::now();
+    usb.write_all(cmd).await?;
+    let usb_resp = usb.read_response().await?;
+    if !usb_resp.starts_with(b"DATA") {
+        // Bootloader rejected download (e.g. FAIL...) — forward directly
+        write_tcp_frame(quic_send, &usb_resp).await?;
+        return Ok(());
+    }
+
+    usb.write_all(&ram_buf).await?;
+    drop(ram_buf); // free laptop RAM immediately
+
+    let usb_secs = usb_start.elapsed().as_secs_f64();
+    info!("USB transfer done in {usb_secs:.2}s");
+
+    // Forward final OKAY / FAIL / INFO from USB to remote client
+    loop {
+        let resp = usb.read_response().await?;
+        write_tcp_frame(quic_send, &resp).await?;
+        if resp.starts_with(b"OKAY") || resp.starts_with(b"FAIL") {
+            break;
+        }
+    }
+
     Ok(())
 }

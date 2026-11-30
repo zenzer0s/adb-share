@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
+use crate::compress::{copy_from_compressed, copy_to_compressed};
 use crate::ticket::{AuthToken, ShareTicket};
 use crate::{ALPN, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
 
@@ -227,13 +228,13 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
 
     let c2s = async {
-        let res = tokio::io::copy(&mut tcp_read, &mut quic_send).await;
+        let res = copy_to_compressed(&mut tcp_read, &mut quic_send).await;
         let _ = quic_send.finish();
         res
     };
 
     let s2c = async {
-        let res = tokio::io::copy(&mut quic_recv, &mut tcp_write).await;
+        let res = copy_from_compressed(&mut quic_recv, &mut tcp_write).await;
         let _ = tcp_write.shutdown().await;
         res
     };
