@@ -26,15 +26,17 @@ pub async fn run_client(
 ) -> Result<()> {
     let ticket = ShareTicket::parse_code_or_ticket(&ticket_str)?;
 
-    let adb_listener = TcpListener::bind(&listen_addr)
+    let (adb_listener, adb_fallback) = bind_with_fallback(&listen_addr, 15037)
         .await
         .with_context(|| format!("failed to bind local ADB listener on {listen_addr}"))?;
+    let actual_adb = adb_listener.local_addr()?;
 
-    let fastboot_listener = TcpListener::bind(&fastboot_listen_addr)
+    let (fastboot_listener, fb_fallback) = bind_with_fallback(&fastboot_listen_addr, 15554)
         .await
         .with_context(|| {
             format!("failed to bind local Fastboot listener on {fastboot_listen_addr}")
         })?;
+    let actual_fb = fastboot_listener.local_addr()?;
 
     let endpoint = Endpoint::builder(presets::N0)
         .bind()
@@ -54,18 +56,23 @@ pub async fn run_client(
                     println!(
                         "Authenticated and connected to remote ADB host! (handshake: {handshake_ms}ms)"
                     );
-                    println!("ADB listening on:      {listen_addr}");
-                    println!("Fastboot listening on: {fastboot_listen_addr}");
+                    if adb_fallback {
+                        println!("Note: {listen_addr} was in use -> using {actual_adb}");
+                    }
+                    if fb_fallback {
+                        println!("Note: {fastboot_listen_addr} was in use -> using {actual_fb}");
+                    }
+                    println!("ADB listening on:      {actual_adb}");
+                    println!("Fastboot listening on: {actual_fb}");
                     println!();
                     println!("Examples:");
-                    if let Some((_, port)) = listen_addr.rsplit_once(':') {
-                        if port == "5037" {
-                            println!("  adb devices");
-                        } else {
-                            println!("  adb -P {port} devices");
-                        }
+                    if actual_adb.port() == 5037 {
+                        println!("  adb devices");
+                    } else {
+                        println!("  adb -P {} devices", actual_adb.port());
+                        println!("  export ANDROID_ADB_SERVER_PORT={}", actual_adb.port());
                     }
-                    println!("  fastboot -s tcp:{fastboot_listen_addr} getvar product");
+                    println!("  fastboot -s tcp:{actual_fb} getvar product");
                     println!();
                     println!("Press Ctrl+C to disconnect.");
                 } else {
@@ -233,4 +240,27 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
 
     tokio::try_join!(c2s, s2c)?;
     Ok(())
+}
+
+async fn bind_with_fallback(
+    preferred: &str,
+    fallback_start: u16,
+) -> std::io::Result<(TcpListener, bool)> {
+    match TcpListener::bind(preferred).await {
+        Ok(l) => Ok((l, false)),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            let host = preferred
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or("127.0.0.1");
+            for port in fallback_start..fallback_start + 20 {
+                if let Ok(l) = TcpListener::bind((host, port)).await {
+                    return Ok((l, true));
+                }
+            }
+            let l = TcpListener::bind((host, 0)).await?;
+            Ok((l, true))
+        }
+        Err(e) => Err(e),
+    }
 }
