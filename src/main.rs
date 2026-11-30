@@ -66,6 +66,7 @@ async fn main() -> Result<()> {
             EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new("adb_share=info,iroh=error")),
         )
+        .with_ansi(!cfg!(windows))
         .with_target(false)
         .without_time()
         .init();

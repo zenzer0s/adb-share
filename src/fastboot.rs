@@ -3,7 +3,7 @@ use iroh::endpoint::{ReadExactError, RecvStream, SendStream};
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Bulk, Direction, In, Out};
 use nusb::{Endpoint, Interface};
-use tracing::{debug, info};
+use tracing::debug;
 
 const FASTBOOT_HANDSHAKE: &[u8; 4] = b"FB01";
 const USB_CLASS_VENDOR: u8 = 0xFF;
@@ -64,7 +64,7 @@ impl FastbootUsb {
                             let _ = bulk_out.clear_halt().await;
                             let _ = bulk_in.clear_halt().await;
 
-                            info!(
+                            debug!(
                                 "opened USB fastboot device (vid={:04x}, pid={:04x}, iface={iface_num})",
                                 dev_info.vendor_id(),
                                 dev_info.product_id()

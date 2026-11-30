@@ -108,7 +108,7 @@ pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -
                             }
                         }
                         Err(e) => {
-                            warn!("failed to accept incoming connection: {e:#}");
+                            debug!("ignored incoming connection error: {e:#}");
                         }
                     }
                 });
