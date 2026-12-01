@@ -42,6 +42,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> 
 
 /// Reads one adaptively compressed frame. Returns `Ok(None)` on clean EOF.
 pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
+    Ok(read_frame_with_wire_len(reader).await?.map(|(data, _)| data))
+}
+
+/// Reads one adaptively compressed frame and returns `(decompressed_bytes, wire_bytes)`.
+pub async fn read_frame_with_wire_len<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<Option<(Vec<u8>, u64)>> {
     let mut header = [0u8; 5];
     let first = reader.read(&mut header[..1]).await?;
     if first == 0 {
@@ -64,12 +71,13 @@ pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<V
         .await
         .context("unexpected EOF reading compressed frame payload")?;
 
+    let wire_len = (5 + len) as u64;
     match flag {
-        FLAG_RAW => Ok(Some(payload)),
+        FLAG_RAW => Ok(Some((payload, wire_len))),
         FLAG_ZSTD => {
             let decompressed = zstd::bulk::decompress(&payload, CHUNK_SIZE * 2)
                 .context("zstd decompression failed")?;
-            Ok(Some(decompressed))
+            Ok(Some((decompressed, wire_len)))
         }
         other => bail!("unknown compression flag: {other}"),
     }
@@ -80,6 +88,21 @@ pub async fn copy_to_compressed<R, W>(reader: &mut R, writer: &mut W) -> Result<
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
+{
+    copy_to_compressed_with_progress(reader, writer, |_| {}).await
+}
+
+/// Copies raw bytes from `reader` and writes adaptively compressed frames to `writer`,
+/// invoking `on_progress` after each chunk.
+pub async fn copy_to_compressed_with_progress<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    mut on_progress: F,
+) -> Result<TransferStats>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+    F: FnMut(TransferStats),
 {
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut stats = TransferStats::default();
@@ -101,6 +124,7 @@ where
                     writer.write_all(&header).await?;
                     writer.write_all(&comp).await?;
                     stats.wire_bytes += (5 + comp.len()) as u64;
+                    on_progress(stats);
                     continue;
                 }
                 _ => (FLAG_RAW, chunk),
@@ -115,6 +139,7 @@ where
         writer.write_all(&header).await?;
         writer.write_all(payload).await?;
         stats.wire_bytes += (5 + payload.len()) as u64;
+        on_progress(stats);
     }
 
     Ok(stats)
@@ -139,6 +164,7 @@ pub struct CompressedReader<R> {
     inner: R,
     buf: Vec<u8>,
     pos: usize,
+    wire_bytes: u64,
 }
 
 impl<R: AsyncRead + Unpin> CompressedReader<R> {
@@ -147,7 +173,12 @@ impl<R: AsyncRead + Unpin> CompressedReader<R> {
             inner,
             buf: Vec::new(),
             pos: 0,
+            wire_bytes: 0,
         }
+    }
+
+    pub fn wire_bytes(&self) -> u64 {
+        self.wire_bytes
     }
 
     /// Reads exactly `out.len()` bytes. Returns `Ok(false)` on clean EOF at byte 0.
@@ -163,8 +194,9 @@ impl<R: AsyncRead + Unpin> CompressedReader<R> {
                 continue;
             }
 
-            match read_frame(&mut self.inner).await? {
-                Some(frame) => {
+            match read_frame_with_wire_len(&mut self.inner).await? {
+                Some((frame, wire_len)) => {
+                    self.wire_bytes += wire_len;
                     self.buf = frame;
                     self.pos = 0;
                 }

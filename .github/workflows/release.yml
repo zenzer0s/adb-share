@@ -17,28 +17,45 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            bin_name: adb-share
+            target: x86_64-unknown-linux-musl
+            bin_path: target/x86_64-unknown-linux-musl/release/adb-share
             asset_name: adb-share-linux-x86_64
           - os: windows-latest
-            bin_name: adb-share.exe
+            target: ""
+            bin_path: target/release/adb-share.exe
             asset_name: adb-share-windows-x86_64.exe
           - os: macos-latest
-            bin_name: adb-share
+            target: ""
+            bin_path: target/release/adb-share
             asset_name: adb-share-macos-arm64
 
     steps:
       - uses: actions/checkout@v6
 
+      - name: Install musl-tools (Linux static build)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
       - name: Build release binary
-        run: cargo build --release
+        shell: bash
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: |
+          if [ -n "${{ matrix.target }}" ]; then
+            cargo build --release --target "${{ matrix.target }}"
+          else
+            cargo build --release
+          fi
 
       - name: Prepare release asset
         shell: bash
-        run: cp "target/release/${{ matrix.bin_name }}" "${{ matrix.asset_name }}"
+        run: cp "${{ matrix.bin_path }}" "${{ matrix.asset_name }}"
 
       - name: Upload to GitHub Release
         shell: bash

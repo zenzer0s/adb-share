@@ -20,16 +20,20 @@ pub fn generate_short_code() -> String {
         .collect()
 }
 
-fn current_utc_day() -> u64 {
-    SystemTime::now()
+fn current_utc_day_and_secs() -> (u64, u64) {
+    let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs()
-        / 86_400
+        .as_secs();
+    (secs / 86_400, secs % 86_400)
 }
 
 pub fn derive_from_code(code: &str) -> (SecretKey, AuthToken) {
-    let day = current_utc_day();
+    let (day, _) = current_utc_day_and_secs();
+    derive_from_code_for_day(code, day)
+}
+
+pub fn derive_from_code_for_day(code: &str, day: u64) -> (SecretKey, AuthToken) {
     let key_input = format!("adb-share-v2-key:{code}:{day}");
     let auth_input = format!("adb-share-v2-auth:{code}:{day}");
 
@@ -69,19 +73,34 @@ impl ShareTicket {
     }
 
     /// Parses either a full `adb2:...` ticket or a 6-character alphanumeric code (e.g. `K7m2X9`).
-    pub fn parse_code_or_ticket(input: &str) -> Result<Self> {
+    /// For 6-character codes, returns today's candidate first, plus an adjacent UTC day fallback
+    /// when near UTC midnight (or slight clock skew) so sessions never break across midnight.
+    pub fn parse_candidates(input: &str) -> Result<Vec<Self>> {
         let trimmed = input.trim();
         if trimmed.starts_with(TICKET_PREFIX) {
-            return Self::decode(trimmed);
+            return Ok(vec![Self::decode(trimmed)?]);
         }
 
         if trimmed.len() == CODE_LEN && trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            let (secret, token) = derive_from_code(trimmed);
-            let addr = EndpointAddr::new(secret.public());
-            return Ok(Self::new(addr, token));
+            let (day, secs_in_day) = current_utc_day_and_secs();
+            let (secret, token) = derive_from_code_for_day(trimmed, day);
+            let mut candidates = vec![Self::new(EndpointAddr::new(secret.public()), token)];
+
+            // Within 2 hours after UTC midnight, also allow yesterday's code;
+            // within 2 hours before UTC midnight, also allow tomorrow's (clock skew).
+            if secs_in_day < 7_200 && day > 0 {
+                let (prev_secret, prev_token) = derive_from_code_for_day(trimmed, day - 1);
+                candidates.push(Self::new(EndpointAddr::new(prev_secret.public()), prev_token));
+            } else if secs_in_day > 79_200 {
+                let (next_secret, next_token) = derive_from_code_for_day(trimmed, day + 1);
+                candidates.push(Self::new(EndpointAddr::new(next_secret.public()), next_token));
+            }
+            return Ok(candidates);
         }
 
-        bail!("invalid code or ticket: expected a 6-character code (e.g. K7m2X9) or an '{TICKET_PREFIX}' ticket");
+        bail!(
+            "invalid code or ticket: expected a 6-character code (e.g. K7m2X9) or an '{TICKET_PREFIX}' ticket"
+        );
     }
 }
 
@@ -111,15 +130,16 @@ mod tests {
         assert!(code.bytes().all(|b| b.is_ascii_alphanumeric()));
 
         let (s1, t1) = derive_from_code(&code);
-        let parsed = ShareTicket::parse_code_or_ticket(&code).expect("parse should succeed");
-        assert_eq!(parsed.addr.id, s1.public());
-        assert_eq!(parsed.token, t1);
+        let parsed = ShareTicket::parse_candidates(&code).expect("parse should succeed");
+        assert!(!parsed.is_empty());
+        assert_eq!(parsed[0].addr.id, s1.public());
+        assert_eq!(parsed[0].token, t1);
     }
 
     #[test]
     fn reject_invalid_input() {
-        assert!(ShareTicket::parse_code_or_ticket("adb1:invalid").is_err());
-        assert!(ShareTicket::parse_code_or_ticket("short").is_err());
-        assert!(ShareTicket::parse_code_or_ticket("bad!@#").is_err());
+        assert!(ShareTicket::parse_candidates("adb1:invalid").is_err());
+        assert!(ShareTicket::parse_candidates("short").is_err());
+        assert!(ShareTicket::parse_candidates("bad!@#").is_err());
     }
 }

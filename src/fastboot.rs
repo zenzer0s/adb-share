@@ -1,11 +1,12 @@
-use std::time::Instant;
+use std::io::Write;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use iroh::endpoint::{RecvStream, SendStream};
 use nusb::descriptors::TransferType;
 use nusb::transfer::{Bulk, Direction, In, Out};
 use nusb::{Endpoint, Interface};
-use tracing::{debug, info};
+use tracing::debug;
 
 use crate::compress::{CompressedReader, write_frame};
 
@@ -16,6 +17,10 @@ const USB_PROTOCOL_FASTBOOT: u8 = 0x03;
 const MAX_USB_CHUNK: usize = 1024 * 1024; // 1 MiB
 const MAX_TCP_FRAME: usize = 64 * 1024 * 1024; // 64 MiB safety cap per TCP frame
 const MAX_RAM_BUFFER: usize = 1024 * 1024 * 1024; // 1 GiB max RAM buffer per fastboot download
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+const USB_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const USB_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_FASTBOOT_INFO_LEN: usize = 64;
 
 struct FastbootUsb {
     _interface: Interface,
@@ -24,6 +29,30 @@ struct FastbootUsb {
 }
 
 impl FastbootUsb {
+    /// Opens the first USB fastboot device, polling briefly if none is present yet
+    /// (handles bootloader <-> fastbootd reboots during `fastboot flashall`).
+    async fn open_with_wait(timeout: Duration) -> Result<Self> {
+        if let Ok(usb) = Self::open_first().await {
+            return Ok(usb);
+        }
+
+        let start = Instant::now();
+        let mut last_err = None;
+        while start.elapsed() < timeout {
+            tokio::time::sleep(USB_POLL_INTERVAL).await;
+            match Self::open_first().await {
+                Ok(usb) => return Ok(usb),
+                Err(e) => last_err = Some(e),
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            anyhow::anyhow!(
+                "no USB fastboot device found (is the phone in bootloader/fastbootd mode?)"
+            )
+        }))
+    }
+
     async fn open_first() -> Result<Self> {
         let devices = nusb::list_devices()
             .await
@@ -89,6 +118,14 @@ impl FastbootUsb {
     }
 
     async fn write_all(&mut self, data: &[u8]) -> Result<()> {
+        self.write_all_with_progress(data, |_| {}).await
+    }
+
+    async fn write_all_with_progress<F>(&mut self, data: &[u8], mut on_progress: F) -> Result<()>
+    where
+        F: FnMut(usize),
+    {
+        let mut sent = 0usize;
         for chunk in data.chunks(MAX_USB_CHUNK) {
             let mut buf = self.bulk_out.allocate(chunk.len());
             buf.extend_from_slice(chunk);
@@ -97,6 +134,8 @@ impl FastbootUsb {
             completion
                 .status
                 .context("USB fastboot bulk-OUT transfer failed")?;
+            sent += chunk.len();
+            on_progress(sent);
         }
         Ok(())
     }
@@ -163,11 +202,12 @@ pub async fn handle_fastboot_stream(
         bail!("invalid fastboot handshake: expected FB01, got {hs:?}");
     }
 
-    let mut usb = match FastbootUsb::open_first().await {
+    let mut usb = match FastbootUsb::open_with_wait(USB_WAIT_TIMEOUT).await {
         Ok(usb) => usb,
         Err(e) => {
             if let Ok(Some(_)) = read_tcp_frame(&mut reader).await {
-                let msg = format!("FAIL{e}");
+                let mut msg = format!("FAIL{e}");
+                msg.truncate(MAX_FASTBOOT_INFO_LEN);
                 let _ = write_tcp_frame(&mut quic_send, msg.as_bytes()).await;
             }
             let _ = quic_send.finish();
@@ -200,6 +240,22 @@ pub async fn handle_fastboot_stream(
             }
         }
 
+        // Show clear host status when flashing/erasing a partition
+        let flash_target = cmd
+            .strip_prefix(b"flash:")
+            .or_else(|| cmd.strip_prefix(b"erase:"))
+            .map(|p| String::from_utf8_lossy(p).into_owned());
+        let flash_start = Instant::now();
+        if let Some(ref part) = flash_target {
+            let action = if cmd.starts_with(b"erase:") {
+                "Erasing"
+            } else {
+                "Flashing"
+            };
+            print!("[FLASH] {action} '{part}' on phone...");
+            let _ = std::io::stdout().flush();
+        }
+
         // Standard command pass-through
         usb.write_all(&cmd).await?;
         debug!("fastboot cmd written to USB");
@@ -210,7 +266,18 @@ pub async fn handle_fastboot_stream(
             debug!("fastboot resp: {}", String::from_utf8_lossy(&resp));
             write_tcp_frame(&mut quic_send, &resp).await?;
 
-            if resp.starts_with(b"OKAY") || resp.starts_with(b"FAIL") {
+            if resp.starts_with(b"OKAY") {
+                if flash_target.is_some() {
+                    println!(" OKAY ({:.2}s)", flash_start.elapsed().as_secs_f64());
+                }
+                break;
+            } else if resp.starts_with(b"FAIL") {
+                if flash_target.is_some() {
+                    println!(
+                        " FAILED ({})",
+                        String::from_utf8_lossy(&resp[4..]).trim()
+                    );
+                }
                 break;
             } else if resp.starts_with(b"DATA") {
                 let hex_str = std::str::from_utf8(&resp[4..])
@@ -250,9 +317,10 @@ async fn handle_ram_buffered_download(
     hex_str: &str,
     total_size: usize,
 ) -> Result<()> {
-    let mb = total_size as f64 / (1024.0 * 1024.0);
-    info!("buffering fastboot image into laptop RAM ({mb:.1} MiB)...");
+    let total_mib = total_size as f64 / (1024.0 * 1024.0);
+    let wire_start = reader.wire_bytes();
     let dl_start = Instant::now();
+    let mut last_print = Instant::now() - PROGRESS_INTERVAL;
 
     // Tell remote fastboot client to start sending data into our laptop RAM
     let data_reply = format!("DATA{hex_str}");
@@ -261,13 +329,46 @@ async fn handle_ram_buffered_download(
     let mut ram_buf = Vec::with_capacity(total_size);
     while ram_buf.len() < total_size {
         let Some(chunk) = read_tcp_frame(reader).await? else {
+            println!();
             bail!("client disconnected while buffering fastboot download into RAM (phone untouched)");
         };
+        if ram_buf.len() + chunk.len() > total_size {
+            println!();
+            bail!(
+                "fastboot download exceeded declared size ({} > {total_size} bytes; phone untouched)",
+                ram_buf.len() + chunk.len()
+            );
+        }
         ram_buf.extend_from_slice(&chunk);
+
+        if last_print.elapsed() >= PROGRESS_INTERVAL {
+            let done = ram_buf.len();
+            let done_mib = done as f64 / (1024.0 * 1024.0);
+            let pct = (done * 100) / total_size.max(1);
+            let speed = done_mib / dl_start.elapsed().as_secs_f64().max(0.001);
+            let wire = reader.wire_bytes().saturating_sub(wire_start);
+            let saved = compression_saved_pct(done as u64, wire);
+            print!(
+                "\r[RAM]   {done_mib:6.1} / {total_mib:.1} MiB ({pct:3}%) — {speed:5.1} MiB/s (zstd saved {saved}%)   "
+            );
+            let _ = std::io::stdout().flush();
+            last_print = Instant::now();
+        }
     }
 
-    let dl_secs = dl_start.elapsed().as_secs_f64();
-    info!("buffered {mb:.1} MiB in {dl_secs:.2}s — sending to phone over USB...");
+    let dl_secs = dl_start.elapsed().as_secs_f64().max(0.001);
+    let dl_speed = total_mib / dl_secs;
+    let wire_total = reader.wire_bytes().saturating_sub(wire_start);
+    let saved_total = compression_saved_pct(total_size as u64, wire_total);
+    println!(
+        "\r[RAM]   {total_mib:6.1} / {total_mib:.1} MiB (100%) — {dl_speed:5.1} MiB/s ({dl_secs:.2}s, zstd saved {saved_total}%)   "
+    );
+
+    // Keep Fastboot INFO packets <= 64 bytes per protocol spec
+    let mut ram_info =
+        format!("INFO[adb-share] RAM {total_mib:.1}M ({dl_secs:.1}s, -{saved_total}%) -> USB");
+    ram_info.truncate(MAX_FASTBOOT_INFO_LEN);
+    let _ = write_tcp_frame(quic_send, ram_info.as_bytes()).await;
 
     // Now talk to the USB bootloader at full USB speed!
     let usb_start = Instant::now();
@@ -279,11 +380,29 @@ async fn handle_ram_buffered_download(
         return Ok(());
     }
 
-    usb.write_all(&ram_buf).await?;
+    let mut last_usb_print = Instant::now() - PROGRESS_INTERVAL;
+    usb.write_all_with_progress(&ram_buf, |sent| {
+        if last_usb_print.elapsed() >= PROGRESS_INTERVAL {
+            let sent_mib = sent as f64 / (1024.0 * 1024.0);
+            let pct = (sent * 100) / total_size.max(1);
+            let speed = sent_mib / usb_start.elapsed().as_secs_f64().max(0.001);
+            print!("\r[USB]   {sent_mib:6.1} / {total_mib:.1} MiB ({pct:3}%) — {speed:5.1} MiB/s   ");
+            let _ = std::io::stdout().flush();
+            last_usb_print = Instant::now();
+        }
+    })
+    .await?;
     drop(ram_buf); // free laptop RAM immediately
 
-    let usb_secs = usb_start.elapsed().as_secs_f64();
-    info!("USB transfer done in {usb_secs:.2}s");
+    let usb_secs = usb_start.elapsed().as_secs_f64().max(0.001);
+    let usb_speed = total_mib / usb_secs;
+    println!(
+        "\r[USB]   {total_mib:6.1} / {total_mib:.1} MiB (100%) — {usb_speed:5.1} MiB/s ({usb_secs:.2}s)   "
+    );
+
+    let mut usb_info = format!("INFO[adb-share] USB done ({usb_secs:.1}s @ {usb_speed:.1}M/s)");
+    usb_info.truncate(MAX_FASTBOOT_INFO_LEN);
+    let _ = write_tcp_frame(quic_send, usb_info.as_bytes()).await;
 
     // Forward final OKAY / FAIL / INFO from USB to remote client
     loop {
@@ -295,4 +414,12 @@ async fn handle_ram_buffered_download(
     }
 
     Ok(())
+}
+
+fn compression_saved_pct(raw: u64, wire: u64) -> u64 {
+    if raw == 0 || wire >= raw {
+        0
+    } else {
+        ((raw - wire) * 100) / raw
+    }
 }

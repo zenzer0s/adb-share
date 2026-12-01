@@ -214,9 +214,16 @@ async fn proxy_stream_to_adb(
     mut quic_recv: RecvStream,
     adb_addr: &str,
 ) -> Result<()> {
-    let tcp = TcpStream::connect(adb_addr)
-        .await
-        .with_context(|| format!("failed to connect to local ADB server at {adb_addr}"))?;
+    let tcp = match TcpStream::connect(adb_addr).await {
+        Ok(stream) => stream,
+        Err(_) => {
+            // Auto-restart local ADB server if it died while host stayed running
+            ensure_local_adb(adb_addr).await;
+            TcpStream::connect(adb_addr)
+                .await
+                .with_context(|| format!("failed to connect to local ADB server at {adb_addr}"))?
+        }
+    };
     let _ = tcp.set_nodelay(true);
 
     let (mut tcp_read, mut tcp_write) = tcp.into_split();
