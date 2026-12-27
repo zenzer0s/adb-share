@@ -10,10 +10,14 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tracing::{debug, info, warn};
 
+use crate::cas::ChunkStore;
 use crate::compress::{copy_from_compressed, copy_to_compressed};
-use crate::fastboot;
+use crate::fastboot::{self, WarmUsbPool};
+use crate::session::cache_base_dir;
 use crate::ticket::{AuthToken, ShareTicket, derive_from_code, generate_short_code};
-use crate::{ALPN, AUTH_DENIED, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
+use crate::{
+    ALPN, AUTH_DENIED, AUTH_OK, STREAM_ADB, STREAM_CACHE_SYNC, STREAM_FASTBOOT_V2, transport_config,
+};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -27,13 +31,24 @@ impl Drop for ClientGuard {
     }
 }
 
-pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -> Result<()> {
+pub async fn run_host(
+    adb_addr: String,
+    max_clients: usize,
+    show_ticket: bool,
+    cache_mb: u64,
+) -> Result<()> {
     ensure_local_adb(&adb_addr).await;
+
+    let cache_root = cache_base_dir();
+    let store = Arc::new(ChunkStore::open(&cache_root, cache_mb));
+    let (cached_chunks, cached_bytes) = store.stats();
+    let usb_pool = WarmUsbPool::new();
 
     let code = generate_short_code();
     let (secret_key, token) = derive_from_code(&code);
 
     let endpoint = Endpoint::builder(presets::N0)
+        .transport_config(transport_config())
         .secret_key(secret_key)
         .alpns(vec![ALPN.to_vec()])
         .bind()
@@ -45,6 +60,14 @@ pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -
     let active_clients = Arc::new(AtomicUsize::new(0));
 
     println!("adb-share host ready (ADB: {adb_addr}, Fastboot: USB)");
+    if cache_mb > 0 {
+        println!(
+            "Delta cache: {:.1} MiB ({cached_chunks} chunks, limit {cache_mb} MiB)",
+            cached_bytes as f64 / (1024.0 * 1024.0)
+        );
+    } else {
+        println!("Delta cache: RAM-only (256 MiB LRU)");
+    }
     if max_clients > 0 {
         println!("Max clients: {max_clients}");
     }
@@ -73,6 +96,8 @@ pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -
                 };
                 let adb_addr = adb_addr.clone();
                 let active_clients = active_clients.clone();
+                let usb_pool = usb_pool.clone();
+                let store = store.clone();
                 tokio::spawn(async move {
                     match incoming.await {
                         Ok(conn) => {
@@ -102,7 +127,7 @@ pub async fn run_host(adb_addr: String, max_clients: usize, show_ticket: bool) -
                             let count = active_clients.load(Ordering::SeqCst);
                             info!("client authenticated: {remote} (active: {count})");
 
-                            if let Err(e) = handle_connection(conn, adb_addr).await {
+                            if let Err(e) = handle_connection(conn, adb_addr, usb_pool, store).await {
                                 warn!("connection {remote} ended with error: {e:#}");
                             } else {
                                 info!("client disconnected: {remote}");
@@ -140,7 +165,9 @@ async fn ensure_local_adb(adb_addr: &str) {
                 warn!("`adb start-server` exited with {status}; continuing anyway");
             }
             Err(e) => {
-                warn!("could not run `adb start-server` ({e}); make sure ADB is running at {adb_addr}");
+                warn!(
+                    "could not run `adb start-server` ({e}); make sure ADB is running at {adb_addr}"
+                );
             }
         }
     } else {
@@ -171,7 +198,12 @@ pub async fn verify_client_auth(conn: &Connection, expected: &AuthToken) -> Resu
     }
 }
 
-async fn handle_connection(conn: Connection, adb_addr: String) -> Result<()> {
+async fn handle_connection(
+    conn: Connection,
+    adb_addr: String,
+    usb_pool: Arc<WarmUsbPool>,
+    store: Arc<ChunkStore>,
+) -> Result<()> {
     loop {
         let (send, recv) = match conn.accept_bi().await {
             Ok(streams) => streams,
@@ -183,8 +215,10 @@ async fn handle_connection(conn: Connection, adb_addr: String) -> Result<()> {
         };
 
         let adb_addr = adb_addr.clone();
+        let usb_pool = usb_pool.clone();
+        let store = store.clone();
         tokio::spawn(async move {
-            if let Err(e) = dispatch_stream(send, recv, &adb_addr).await {
+            if let Err(e) = dispatch_stream(send, recv, &adb_addr, usb_pool, store).await {
                 debug!("stream ended: {e:#}");
             }
         });
@@ -195,6 +229,8 @@ async fn dispatch_stream(
     quic_send: SendStream,
     mut quic_recv: RecvStream,
     adb_addr: &str,
+    usb_pool: Arc<WarmUsbPool>,
+    store: Arc<ChunkStore>,
 ) -> Result<()> {
     let mut tag = [0u8; 1];
     quic_recv
@@ -204,7 +240,10 @@ async fn dispatch_stream(
 
     match tag[0] {
         STREAM_ADB => proxy_stream_to_adb(quic_send, quic_recv, adb_addr).await,
-        STREAM_FASTBOOT => fastboot::handle_fastboot_stream(quic_send, quic_recv).await,
+        STREAM_FASTBOOT_V2 => {
+            fastboot::handle_fastboot_v2_stream(quic_send, quic_recv, usb_pool, store).await
+        }
+        STREAM_CACHE_SYNC => fastboot::handle_cache_sync_stream(quic_send, quic_recv, store).await,
         other => bail!("unknown stream service tag: {other}"),
     }
 }
@@ -217,7 +256,6 @@ async fn proxy_stream_to_adb(
     let tcp = match TcpStream::connect(adb_addr).await {
         Ok(stream) => stream,
         Err(_) => {
-            // Auto-restart local ADB server if it died while host stayed running
             ensure_local_adb(adb_addr).await;
             TcpStream::connect(adb_addr)
                 .await

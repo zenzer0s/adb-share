@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -9,18 +10,32 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, info, warn};
 
 use crate::compress::{copy_from_compressed, copy_to_compressed_with_progress};
+use crate::fastboot_client::{
+    ClientFastbootState, handle_local_fastboot_tcp, handle_local_prefetch_tcp,
+};
+use crate::session::ActiveSession;
 use crate::ticket::{AuthToken, ShareTicket};
-use crate::{ALPN, AUTH_OK, STREAM_ADB, STREAM_FASTBOOT};
+use crate::{ALPN, AUTH_OK, STREAM_ADB, transport_config};
 
 const INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
-const PROGRESS_THRESHOLD_BYTES: u64 = 1024 * 1024; // Only show upload progress for transfers >= 1 MiB
+const PROGRESS_THRESHOLD_BYTES: u64 = 1024 * 1024; // Only show ADB upload progress >= 1 MiB
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 enum AuthError {
     Rejected,
     VersionMismatch,
     Transport(anyhow::Error),
+}
+
+struct SessionFileGuard {
+    pid: u32,
+}
+
+impl Drop for SessionFileGuard {
+    fn drop(&mut self) {
+        ActiveSession::clear_if_owner(self.pid);
+    }
 }
 
 pub async fn run_client(
@@ -44,7 +59,26 @@ pub async fn run_client(
         })?;
     let actual_fb = fastboot_listener.local_addr()?;
 
+    // Ephemeral loopback listener used by `adb-share flash` for background cache prefetching
+    let prefetch_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .context("failed to bind local prefetch listener")?;
+    let actual_prefetch = prefetch_listener.local_addr()?;
+
+    let pid = std::process::id();
+    let session = ActiveSession {
+        adb_addr: actual_adb,
+        fastboot_addr: actual_fb,
+        prefetch_addr: actual_prefetch,
+        pid,
+    };
+    if let Err(e) = session.write() {
+        debug!("could not write session file: {e:#}");
+    }
+    let _session_guard = SessionFileGuard { pid };
+
     let endpoint = Endpoint::builder(presets::N0)
+        .transport_config(transport_config())
         .bind()
         .await
         .context("failed to bind iroh endpoint")?;
@@ -80,12 +114,14 @@ pub async fn run_client(
                         println!("  adb -P {} devices", actual_adb.port());
                         println!("  export ANDROID_ADB_SERVER_PORT={}", actual_adb.port());
                     }
+                    println!("  adb-share flash vendor_a:vendor.img boot_a:boot.img --reboot");
+                    println!("  adb-share fb getvar product");
                     println!("  fastboot -s tcp:{actual_fb} getvar product");
                     println!();
                     println!("Press Ctrl+C to disconnect.");
                 } else {
                     println!(
-                        "Reconnected to remote ADB host ({path_desc}, handshake: {handshake_ms}ms)"
+                        "Reconnected to remote host ({path_desc}, handshake: {handshake_ms}ms)"
                     );
                 }
                 conn
@@ -125,11 +161,21 @@ pub async fn run_client(
             }
         };
 
+        // Sync initial chunk index from host and prepare local Fastboot acceleration state
+        let fb_state = ClientFastbootState::init(&conn).await;
+
         // Watch for Relay -> Direct P2P upgrades in the background
         let watch_conn = conn.clone();
         let watcher = tokio::spawn(watch_path_upgrades(watch_conn));
 
-        let should_exit = serve_connection(&adb_listener, &fastboot_listener, &conn).await?;
+        let should_exit = serve_connection(
+            &adb_listener,
+            &fastboot_listener,
+            &prefetch_listener,
+            &conn,
+            fb_state,
+        )
+        .await?;
         watcher.abort();
         conn.close(0u32.into(), b"client shutdown");
 
@@ -179,7 +225,9 @@ async fn connect_and_auth(
 async fn serve_connection(
     adb_listener: &TcpListener,
     fastboot_listener: &TcpListener,
+    prefetch_listener: &TcpListener,
     conn: &Connection,
+    fb_state: Arc<ClientFastbootState>,
 ) -> Result<bool> {
     loop {
         tokio::select! {
@@ -195,7 +243,7 @@ async fn serve_connection(
                 debug!("accepted local ADB connection from {peer}");
                 let conn = conn.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = proxy_tcp_to_quic(tcp, conn, STREAM_ADB).await {
+                    if let Err(e) = proxy_adb_tcp_to_quic(tcp, conn).await {
                         debug!("local ADB stream {peer} ended: {e:#}");
                     }
                 });
@@ -204,9 +252,21 @@ async fn serve_connection(
                 let (tcp, peer) = accepted.context("failed to accept local Fastboot connection")?;
                 debug!("accepted local Fastboot connection from {peer}");
                 let conn = conn.clone();
+                let fb_state = fb_state.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = proxy_tcp_to_quic(tcp, conn, STREAM_FASTBOOT).await {
+                    if let Err(e) = handle_local_fastboot_tcp(tcp, conn, fb_state).await {
                         debug!("local Fastboot stream {peer} ended: {e:#}");
+                    }
+                });
+            }
+            accepted = prefetch_listener.accept() => {
+                let (tcp, peer) = accepted.context("failed to accept local prefetch connection")?;
+                debug!("accepted local prefetch connection from {peer}");
+                let conn = conn.clone();
+                let fb_state = fb_state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_local_prefetch_tcp(tcp, conn, fb_state).await {
+                        debug!("local prefetch stream {peer} ended: {e:#}");
                     }
                 });
             }
@@ -226,20 +286,21 @@ async fn wait_or_ctrl_c(delay: Duration) -> bool {
 }
 
 async fn authenticate(conn: &Connection, token: &AuthToken) -> std::result::Result<(), AuthError> {
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("failed to open auth stream")))?;
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| {
+        AuthError::Transport(anyhow::Error::from(e).context("failed to open auth stream"))
+    })?;
 
-    send.write_all(token)
-        .await
-        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("failed to send auth token")))?;
+    send.write_all(token).await.map_err(|e| {
+        AuthError::Transport(anyhow::Error::from(e).context("failed to send auth token"))
+    })?;
     let _ = send.finish();
 
     let mut status = [0u8; 1];
-    recv.read_exact(&mut status)
-        .await
-        .map_err(|e| AuthError::Transport(anyhow::Error::from(e).context("host closed connection during auth")))?;
+    recv.read_exact(&mut status).await.map_err(|e| {
+        AuthError::Transport(
+            anyhow::Error::from(e).context("host closed connection during auth"),
+        )
+    })?;
 
     if status[0] != AUTH_OK {
         return Err(AuthError::Rejected);
@@ -248,7 +309,7 @@ async fn authenticate(conn: &Connection, token: &AuthToken) -> std::result::Resu
     Ok(())
 }
 
-async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) -> Result<()> {
+async fn proxy_adb_tcp_to_quic(tcp: TcpStream, conn: Connection) -> Result<()> {
     let _ = tcp.set_nodelay(true);
     let (mut quic_send, mut quic_recv) = conn
         .open_bi()
@@ -256,7 +317,7 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
         .context("failed to open bidirectional QUIC stream")?;
 
     quic_send
-        .write_all(&[service_tag])
+        .write_all(&[STREAM_ADB])
         .await
         .context("failed to write stream service tag")?;
 
@@ -266,11 +327,6 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
         let start = Instant::now();
         let mut last_print = Instant::now() - PROGRESS_INTERVAL;
         let mut printed_progress = false;
-        let label = if service_tag == STREAM_FASTBOOT {
-            "FASTBOOT"
-        } else {
-            "ADB"
-        };
 
         let res = copy_to_compressed_with_progress(&mut tcp_read, &mut quic_send, |stats| {
             if stats.raw_bytes >= PROGRESS_THRESHOLD_BYTES
@@ -285,7 +341,7 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
                     0
                 };
                 print!(
-                    "\r[UPLOAD {label}] {raw_mib:6.1} MiB (wire: {wire_mib:.1} MiB, saved {saved}%) — {speed:5.1} MiB/s   "
+                    "\r[UPLOAD ADB] {raw_mib:6.1} MiB (wire: {wire_mib:.1} MiB, saved {saved}%) — {speed:5.1} MiB/s   "
                 );
                 let _ = std::io::stdout().flush();
                 last_print = Instant::now();
@@ -306,7 +362,7 @@ async fn proxy_tcp_to_quic(tcp: TcpStream, conn: Connection, service_tag: u8) ->
                     0
                 };
                 println!(
-                    "\r[UPLOAD {label}] {raw_mib:6.1} MiB (wire: {wire_mib:.1} MiB, saved {saved}%) — {speed:5.1} MiB/s ({secs:.2}s)   "
+                    "\r[UPLOAD ADB] {raw_mib:6.1} MiB (wire: {wire_mib:.1} MiB, saved {saved}%) — {speed:5.1} MiB/s ({secs:.2}s)   "
                 );
             } else {
                 println!();

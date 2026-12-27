@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 
 const FLAG_RAW: u8 = 0;
 const FLAG_ZSTD: u8 = 1;
 const MIN_COMPRESS_BYTES: usize = 1024;
-const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB
+const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB
 const MAX_FRAME_LEN: usize = 4 * 1024 * 1024; // 4 MiB safety cap
-const ZSTD_LEVEL: i32 = 3;
+const ZSTD_LEVEL: i32 = 1;
+const PIPELINE_DEPTH: usize = 8;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TransferStats {
@@ -14,50 +16,41 @@ pub struct TransferStats {
     pub wire_bytes: u64,
 }
 
-/// Writes one adaptively compressed frame (`[flag: u8][len: u32 BE][payload]`).
-pub async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, data: &[u8]) -> Result<usize> {
-    if data.is_empty() {
-        return Ok(0);
-    }
-
-    for chunk in data.chunks(CHUNK_SIZE) {
-        let (flag, payload): (u8, Vec<u8>) = if chunk.len() >= MIN_COMPRESS_BYTES {
-            match zstd::bulk::compress(chunk, ZSTD_LEVEL) {
-                Ok(comp) if comp.len() + 32 < chunk.len() => (FLAG_ZSTD, comp),
-                _ => (FLAG_RAW, chunk.to_vec()),
+fn pack_frame(raw: &[u8], compressor: &mut zstd::bulk::Compressor<'_>) -> Vec<u8> {
+    if raw.len() >= MIN_COMPRESS_BYTES {
+        if let Ok(comp) = compressor.compress(raw) {
+            if comp.len() + 32 < raw.len() {
+                let mut framed = Vec::with_capacity(5 + comp.len());
+                framed.push(FLAG_ZSTD);
+                framed.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+                framed.extend_from_slice(&comp);
+                return framed;
             }
-        } else {
-            (FLAG_RAW, chunk.to_vec())
-        };
-
-        let mut header = [0u8; 5];
-        header[0] = flag;
-        header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        writer.write_all(&header).await?;
-        writer.write_all(&payload).await?;
+        }
     }
 
-    Ok(data.len())
+    let mut framed = Vec::with_capacity(5 + raw.len());
+    framed.push(FLAG_RAW);
+    framed.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+    framed.extend_from_slice(raw);
+    framed
 }
 
-/// Reads one adaptively compressed frame. Returns `Ok(None)` on clean EOF.
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<Vec<u8>>> {
-    Ok(read_frame_with_wire_len(reader).await?.map(|(data, _)| data))
-}
-
-/// Reads one adaptively compressed frame and returns `(decompressed_bytes, wire_bytes)`.
-pub async fn read_frame_with_wire_len<R: AsyncRead + Unpin>(
-    reader: &mut R,
-) -> Result<Option<(Vec<u8>, u64)>> {
+/// Reads one raw wire frame `(flag, payload)` without decompressing yet.
+/// Returns `Ok(None)` on clean EOF at byte 0.
+async fn read_raw_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0u8; 5];
-    let first = reader.read(&mut header[..1]).await?;
-    if first == 0 {
-        return Ok(None);
+    let mut filled = 0usize;
+    while filled < 5 {
+        let n = reader.read(&mut header[filled..]).await?;
+        if n == 0 {
+            if filled == 0 {
+                return Ok(None);
+            }
+            bail!("unexpected EOF reading compressed frame header");
+        }
+        filled += n;
     }
-    reader
-        .read_exact(&mut header[1..5])
-        .await
-        .context("unexpected EOF reading compressed frame header")?;
 
     let flag = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
@@ -71,16 +64,7 @@ pub async fn read_frame_with_wire_len<R: AsyncRead + Unpin>(
         .await
         .context("unexpected EOF reading compressed frame payload")?;
 
-    let wire_len = (5 + len) as u64;
-    match flag {
-        FLAG_RAW => Ok(Some((payload, wire_len))),
-        FLAG_ZSTD => {
-            let decompressed = zstd::bulk::decompress(&payload, CHUNK_SIZE * 2)
-                .context("zstd decompression failed")?;
-            Ok(Some((decompressed, wire_len)))
-        }
-        other => bail!("unknown compression flag: {other}"),
-    }
+    Ok(Some((flag, payload)))
 }
 
 /// Copies raw bytes from `reader` and writes adaptively compressed frames to `writer`.
@@ -92,8 +76,8 @@ where
     copy_to_compressed_with_progress(reader, writer, |_| {}).await
 }
 
-/// Copies raw bytes from `reader` and writes adaptively compressed frames to `writer`,
-/// invoking `on_progress` after each chunk.
+/// Pipelined compression copy: async reader -> dedicated blocking zstd worker (reused context)
+/// -> async writer. Overlaps network I/O with compression without blocking Tokio worker threads.
 pub async fn copy_to_compressed_with_progress<R, W, F>(
     reader: &mut R,
     writer: &mut W,
@@ -104,119 +88,114 @@ where
     W: AsyncWrite + Unpin,
     F: FnMut(TransferStats),
 {
-    let mut buf = vec![0u8; CHUNK_SIZE];
-    let mut stats = TransferStats::default();
+    let (raw_tx, mut raw_rx) = mpsc::channel::<Vec<u8>>(PIPELINE_DEPTH);
+    let (wire_tx, mut wire_rx) = mpsc::channel::<(usize, Vec<u8>)>(PIPELINE_DEPTH);
 
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let chunk = &buf[..n];
-        stats.raw_bytes += n as u64;
-
-        let (flag, payload): (u8, &[u8]) = if n >= MIN_COMPRESS_BYTES {
-            match zstd::bulk::compress(chunk, ZSTD_LEVEL) {
-                Ok(comp) if comp.len() + 32 < n => {
-                    let mut header = [0u8; 5];
-                    header[0] = FLAG_ZSTD;
-                    header[1..5].copy_from_slice(&(comp.len() as u32).to_be_bytes());
-                    writer.write_all(&header).await?;
-                    writer.write_all(&comp).await?;
-                    stats.wire_bytes += (5 + comp.len()) as u64;
-                    on_progress(stats);
-                    continue;
-                }
-                _ => (FLAG_RAW, chunk),
+    let comp_task = tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut compressor =
+            zstd::bulk::Compressor::new(ZSTD_LEVEL).context("failed to initialize zstd compressor")?;
+        while let Some(chunk) = raw_rx.blocking_recv() {
+            let raw_len = chunk.len();
+            let framed = pack_frame(&chunk, &mut compressor);
+            if wire_tx.blocking_send((raw_len, framed)).is_err() {
+                break;
             }
-        } else {
-            (FLAG_RAW, chunk)
-        };
+        }
+        Ok(())
+    });
 
-        let mut header = [0u8; 5];
-        header[0] = flag;
-        header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        writer.write_all(&header).await?;
-        writer.write_all(payload).await?;
-        stats.wire_bytes += (5 + payload.len()) as u64;
-        on_progress(stats);
-    }
+    let read_fut = async {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        loop {
+            let n = reader.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if raw_tx.send(buf[..n].to_vec()).await.is_err() {
+                break;
+            }
+        }
+        drop(raw_tx);
+        Ok::<(), anyhow::Error>(())
+    };
 
+    let write_fut = async {
+        let mut stats = TransferStats::default();
+        while let Some((raw_len, framed)) = wire_rx.recv().await {
+            writer.write_all(&framed).await?;
+            stats.raw_bytes += raw_len as u64;
+            stats.wire_bytes += framed.len() as u64;
+            on_progress(stats);
+        }
+        Ok::<TransferStats, anyhow::Error>(stats)
+    };
+
+    let (_, stats) = tokio::try_join!(read_fut, write_fut)?;
+    comp_task
+        .await
+        .context("zstd compression worker panicked")??;
     Ok(stats)
 }
 
-/// Reads adaptively compressed frames from `reader` and writes raw bytes to `writer`.
+/// Pipelined decompression copy: async reader -> dedicated blocking zstd worker (reused context)
+/// -> async writer.
 pub async fn copy_from_compressed<R, W>(reader: &mut R, writer: &mut W) -> Result<u64>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut total = 0u64;
-    while let Some(chunk) = read_frame(reader).await? {
-        writer.write_all(&chunk).await?;
-        total += chunk.len() as u64;
-    }
+    let (wire_tx, mut wire_rx) = mpsc::channel::<(u8, Vec<u8>)>(PIPELINE_DEPTH);
+    let (raw_tx, mut raw_rx) = mpsc::channel::<Result<Vec<u8>>>(PIPELINE_DEPTH);
+
+    let decomp_task = tokio::task::spawn_blocking(move || {
+        let mut decompressor = match zstd::bulk::Decompressor::new() {
+            Ok(d) => d,
+            Err(e) => {
+                let _ = raw_tx.blocking_send(Err(anyhow::Error::from(e)
+                    .context("failed to initialize zstd decompressor")));
+                return;
+            }
+        };
+
+        while let Some((flag, payload)) = wire_rx.blocking_recv() {
+            let out = match flag {
+                FLAG_RAW => Ok(payload),
+                FLAG_ZSTD => decompressor
+                    .decompress(&payload, CHUNK_SIZE * 2)
+                    .context("zstd decompression failed"),
+                other => Err(anyhow::anyhow!("unknown compression flag: {other}")),
+            };
+            if raw_tx.blocking_send(out).is_err() {
+                break;
+            }
+        }
+    });
+
+    let read_fut = async {
+        while let Some((flag, payload)) = read_raw_frame(reader).await? {
+            if wire_tx.send((flag, payload)).await.is_err() {
+                break;
+            }
+        }
+        drop(wire_tx);
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let write_fut = async {
+        let mut total = 0u64;
+        while let Some(res) = raw_rx.recv().await {
+            let chunk = res?;
+            writer.write_all(&chunk).await?;
+            total += chunk.len() as u64;
+        }
+        Ok::<u64, anyhow::Error>(total)
+    };
+
+    let (_, total) = tokio::try_join!(read_fut, write_fut)?;
+    decomp_task
+        .await
+        .context("zstd decompression worker panicked")?;
     Ok(total)
-}
-
-/// Buffered reader over a compressed frame stream supporting `read_exact` and EOF detection.
-pub struct CompressedReader<R> {
-    inner: R,
-    buf: Vec<u8>,
-    pos: usize,
-    wire_bytes: u64,
-}
-
-impl<R: AsyncRead + Unpin> CompressedReader<R> {
-    pub fn new(inner: R) -> Self {
-        Self {
-            inner,
-            buf: Vec::new(),
-            pos: 0,
-            wire_bytes: 0,
-        }
-    }
-
-    pub fn wire_bytes(&self) -> u64 {
-        self.wire_bytes
-    }
-
-    /// Reads exactly `out.len()` bytes. Returns `Ok(false)` on clean EOF at byte 0.
-    pub async fn read_exact_or_eof(&mut self, out: &mut [u8]) -> Result<bool> {
-        let mut filled = 0;
-        while filled < out.len() {
-            if self.pos < self.buf.len() {
-                let avail = self.buf.len() - self.pos;
-                let take = avail.min(out.len() - filled);
-                out[filled..filled + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
-                self.pos += take;
-                filled += take;
-                continue;
-            }
-
-            match read_frame_with_wire_len(&mut self.inner).await? {
-                Some((frame, wire_len)) => {
-                    self.wire_bytes += wire_len;
-                    self.buf = frame;
-                    self.pos = 0;
-                }
-                None => {
-                    if filled == 0 {
-                        return Ok(false);
-                    }
-                    bail!("unexpected EOF in compressed stream");
-                }
-            }
-        }
-        Ok(true)
-    }
-
-    pub async fn read_exact(&mut self, out: &mut [u8]) -> Result<()> {
-        if !self.read_exact_or_eof(out).await? {
-            bail!("unexpected EOF in compressed stream");
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -225,7 +204,6 @@ mod tests {
 
     #[tokio::test]
     async fn compresses_image_like_data_and_roundtrips() {
-        // Simulate a 1 MiB raw partition image (mostly zeros + structured patterns)
         let mut raw = vec![0u8; 1024 * 1024];
         for (i, b) in raw.iter_mut().enumerate().step_by(37) {
             *b = (i % 251) as u8;
