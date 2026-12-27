@@ -223,15 +223,16 @@ pub async fn handle_local_fastboot_tcp(
         if let Some(hex_bytes) = cmd.strip_prefix(b"download:") {
             let hex_str = std::str::from_utf8(hex_bytes)
                 .context("invalid UTF-8 in download length")?
-                .trim();
-            if let Ok(total_size) = usize::from_str_radix(hex_str, 16) {
+                .trim()
+                .to_string();
+            if let Ok(total_size) = usize::from_str_radix(&hex_str, 16) {
                 if total_size > 0 && total_size <= MAX_RAM_BUFFER {
                     handle_local_delta_download(
                         &mut tcp,
                         &mut fb_stream,
                         &state,
                         cmd,
-                        hex_str,
+                        &hex_str,
                         total_size,
                     )
                     .await?;
